@@ -3050,7 +3050,11 @@ void d3d8_present(d3ddev *d)
         ov_begin();
         game_menu_draw_overlay(w, h, fdx, fdy, fdw, fdh);
         game_potion_draw_overlay(w, h);
+#ifndef __ANDROID__  // Android: без подсказки «⊖ Пропустить» (ролики пропускает кнопка «Меню»)
         ov_draw_skip_hint(w, h, skip_active, rus);
+#else
+        (void)skip_active;
+#endif
         ov_draw_save_badge(w, h, rus);
         if (g_fps_overlay)
             draw_fps_badge(ov_fps, w, h);

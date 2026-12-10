@@ -717,7 +717,11 @@ void game_menu_draw_overlay(int win_w, int win_h, float dx, float dy, float dw, 
         return;
     if (g_game_vis)
         draw_game_key_icons(dx, dy, dw, dh);
+#ifndef __ANDROID__  // Android: подсказки кнопок («Выбрать», «Назад»…) не нужны — меню жмут пальцем
     draw_legend(win_w, win_h, g_draw_focus_kind, g_draw_has_tabs, g_draw_page_kind, g_draw_items, g_draw_deleting);
+#else
+    (void)draw_legend;
+#endif
 }
 
 // Выход из режима удаления сохранения (ShFEGUIPage.AmDeleteing = false): откат DisableOptionalButtons()
