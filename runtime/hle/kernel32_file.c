@@ -148,7 +148,13 @@ static u8 *io_page_alloc(size_t n)
     size_t sz = (n + IO_PAGE - 1u) & ~(size_t)(IO_PAGE - 1u);
     if (!sz)
         sz = IO_PAGE;
+#ifdef __ANDROID__
+    // aligned_alloc в Bionic — только с API 28 (minSdk 24); posix_memalign — везде, освобождается тем же free
+    void *p = NULL;
+    return posix_memalign(&p, IO_PAGE, sz) == 0 ? (u8 *)p : NULL;
+#else
     return aligned_alloc(IO_PAGE, sz);
+#endif
 }
 
 void hle_file_flush_all(void);
