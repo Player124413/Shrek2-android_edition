@@ -384,7 +384,10 @@ static int sdl_rumble_sink(u16 low, u16 high, u32 ms, void *ctx)
     return ok;
 }
 
-static void on_pad_disconnected_autopause(void)
+// Геймпад отключили: оси, слой, колесо и замедление — сбросить, нажатое — отпустить. pause — ещё и Esc (меню
+// паузы) посреди игры: только Switch (в доке без контроллеров играть нечем); на Android и ПК паузы нет —
+// можно продолжить пальцами или клавиатурой
+static void on_pad_disconnected_autopause(int pause)
 {
     memset(g_axis, 0, sizeof g_axis);
     g_trig[0] = g_trig[1] = 0;
@@ -396,7 +399,7 @@ static void on_pad_disconnected_autopause(void)
     potion_slowmo_reset_hard();
     release_all();
     rumble_mix_stop_all(0);
-    if (!g_menu && !qm_is_open()) {
+    if (pause && !g_menu && !qm_is_open()) {
         fprintf(stderr, "[pad] controller disconnected during gameplay -> auto-pause\n");
         key(0x1B, 1);
         key(0x1B, 0);
@@ -1696,7 +1699,7 @@ void input_tick(void)
     {
         u32 st = hidGetNpadStyleSet(HidNpadIdType_Handheld) | hidGetNpadStyleSet(HidNpadIdType_No1);
         if (g_nx_prev_pad_mask != 0 && st == 0)
-            on_pad_disconnected_autopause();
+            on_pad_disconnected_autopause(1);
         g_nx_prev_pad_mask = st;
     }
 #endif
@@ -1989,8 +1992,8 @@ void input_event(const void *p)
         g_trig[0] = g_trig[1] = 0;
         g_touch_applied = 0;  // кнопки, которые держит палец, нажмутся заново в touch_tick
 #ifndef __SWITCH__
-        if (!left)  // последний геймпад отключили посреди игры — пауза
-            on_pad_disconnected_autopause();
+        if (!left)  // последний геймпад отключили: сбросить его состояние, без паузы
+            on_pad_disconnected_autopause(0);
 #endif
         break;
     }
