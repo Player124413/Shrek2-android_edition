@@ -103,7 +103,7 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
                 }
             }
         }
-        if (!editMode) drawGear(canvas)
+        if (gearShown()) drawGear(canvas)
     }
 
     private fun drawGrid(canvas: Canvas) {
@@ -254,7 +254,10 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         return true
     }
 
-    private fun onGearAt(x: Float, y: Float) = hypot(x - gearX(), y - gearY()) < gearRadius() * 1.6f
+    // шестерёнка — только при включённом экранном управлении (выключено — не рисуется и не ловит касания;
+    // раскладка правится в лаунчере, читы — L3+R3 геймпада)
+    private fun gearShown() = !editMode && settings.touchEnabled
+    private fun onGearAt(x: Float, y: Float) = gearShown() && hypot(x - gearX(), y - gearY()) < gearRadius() * 1.6f
 
     private fun hit(x: Float, y: Float, kinds: Set<Kind>): Control? {
         var best: Control? = null
