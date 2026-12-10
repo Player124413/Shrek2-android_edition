@@ -22,6 +22,7 @@
 #include <switch.h>
 #endif
 
+#include "runtime/game/potion.h"
 #include "runtime/game/uobj.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/overlay.h"
@@ -41,6 +42,7 @@ static struct {
 enum {
     C_MULTI = 1, C_SLIDER = 2, C_COMBO = 4, C_TABS = 8, C_EDIT = 16,
     C_OPT_GAME = 32, C_OPT_VIDEO = 64, C_OPT_PAGE = 128,
+    C_FE = 256, C_IG_CTRL = 512, C_POSTER_POP = 1024, C_POTION_MENU = 2048, C_CREDITS = 4096,
 };
 static struct {
     u32 cls, kind, caption;  // C_*; смещение FString Caption (0 — нет)
@@ -54,9 +56,9 @@ typedef struct {
 
 // состояние для хоста и запросы от него
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_open, g_focus_kind, g_has_back;
+static int g_open, g_focus_kind, g_has_back, g_deleting;
 static game_rect g_back;
-static int g_req_nav[8], g_req_nav_n, g_req_tab, g_req_cursor = -1, g_req_edit;
+static int g_req_nav[8], g_req_nav_n, g_req_tab, g_req_cursor = -1, g_req_edit, g_req_cancel_delete;
 static unsigned g_point_req, g_point_done;  // номер последнего запроса точки и исполненного
 static float g_point_x, g_point_y;
 static u32 g_point_frame;  // кадр, в котором точка поставлена
@@ -81,7 +83,12 @@ static int cls_slot(u32 obj)
                             (uo_is_a(obj, "GUIEditBox") ? C_EDIT : 0) |
                             (uo_is_a(obj, "Tab_OptionsGame") ? C_OPT_GAME : 0) |
                             (uo_is_a(obj, "Tab_OptionsVideo") ? C_OPT_VIDEO : 0) |
-                            (uo_is_a(obj, "Tab_Options") ? C_OPT_PAGE : 0);
+                            (uo_is_a(obj, "Tab_Options") ? C_OPT_PAGE : 0) |
+                            (uo_is_a(obj, "ShFEGUIPage") ? C_FE : 0) |
+                            (uo_is_a(obj, "ShInGameMenuControls") ? C_IG_CTRL : 0) |
+                            (uo_is_a(obj, "SHInGameMenuPosterPopUp") ? C_POSTER_POP : 0) |
+                            (uo_is_a(obj, "SHPotionSelectMenu") ? C_POTION_MENU : 0) |
+                            (uo_is_a(obj, "SHCreditsGUIPage") ? C_CREDITS : 0);
             g_cls[i].caption = uo_find_prop(cls, "Caption", &p) ? p.offset : 0;
             return i;
         }
@@ -211,7 +218,8 @@ static unsigned g_bb_w, g_bb_h;
 static int g_game_vis;
 static game_rect g_game_btns[6];
 static int g_game_btn_ok[6];
-static int g_draw_open, g_draw_focus_kind, g_draw_has_tabs;
+static int g_draw_open, g_draw_focus_kind, g_draw_has_tabs, g_draw_items, g_draw_deleting;
+static u32 g_draw_page_kind;
 
 static const struct {
     const char *label, *button, *caption[2], *keys[2];  // [0] — английская, [1] — русская
@@ -528,8 +536,7 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ?
 
 static float draw_text_shadow(float x, float y, float h, u32 rgba, const char *s)
 {
-    ov_text(x + 1.0f, y + 1.0f, h, OV_RGBA(15, 12, 8, 210), s);
-    return ov_text(x, y, h, rgba, s);
+    return ov_text_storybook(x, y, h, rgba, 1.0f, s);
 }
 
 // Значки Switch поверх кнопок btnKey* вкладки Tab_OptionsGame: Bounds переводятся из заднего буфера в окно,
@@ -537,7 +544,7 @@ static float draw_text_shadow(float x, float y, float h, u32 rgba, const char *s
 static void draw_game_key_icons(float dx, float dy, float dw, float dh)
 {
     static const ov_button potion_btns[] = {OV_DPAD, OV_X, OV_A, OV_B, OV_Y, OV_R};
-    const u32 txt_col = OV_RGBA(255, 245, 220, 255);
+    const u32 txt_col = OV_RGBA(250, 240, 214, 255);
     if (!g_bb_w || !g_bb_h || dw <= 0.0f || dh <= 0.0f)
         return;
     float sx = dw / (float)g_bb_w, sy = dh / (float)g_bb_h;
@@ -566,27 +573,49 @@ static void draw_game_key_icons(float dx, float dy, float dw, float dh)
             }
             float x = rx0 + (rw - total) * 0.5f, cy = (ry0 + ry1) * 0.5f;
             x += ov_icon(x, cy - ih * 0.5f, ih, b) + gap;
-            draw_text_shadow(x, cy - th * 0.54f, th, txt_col, lbl);
+            draw_text_shadow(x, ov_text_vcenter_y(cy, th), th, txt_col, lbl);
         } else if (i == 3) {
-            float pgap = ih * 0.22f, plus_w = ov_text_width(th, "+");
-            total = ov_icon_width(ih, OV_ZL) + pgap + plus_w + pgap;
-            for (size_t k = 0; k < sizeof potion_btns / sizeof potion_btns[0]; k++)
-                total += ov_icon_width(ih, potion_btns[k]) + (k ? pgap : 0.0f);
-            if (total > rw - 8.0f && total > 1.0f) {
-                float s = (rw - 8.0f) / total;
-                ih *= s;
-                th *= s;
-                pgap *= s;
-                plus_w = ov_text_width(th, "+");
+            if (game_potion_enabled()) {
+                float pgap = ih * 0.25f, plus_w = ov_text_width(th, "+");
+                const char *rlbl = g_rus ? "ПРАВЫЙ СТИК" : "R STICK";
+                total = ov_icon_width(ih, OV_ZL) + pgap + plus_w + pgap + ov_icon_width(ih, OV_RSTICK) + pgap +
+                        ov_text_width(th, rlbl);
+                if (total > rw - 8.0f && total > 1.0f) {
+                    float s = (rw - 8.0f) / total;
+                    ih *= s;
+                    th *= s;
+                    pgap *= s;
+                    plus_w = ov_text_width(th, "+");
+                    total = ov_icon_width(ih, OV_ZL) + pgap + plus_w + pgap + ov_icon_width(ih, OV_RSTICK) + pgap +
+                            ov_text_width(th, rlbl);
+                }
+                float x = rx0 + (rw - total) * 0.5f, cy = (ry0 + ry1) * 0.5f;
+                float ty = ov_text_vcenter_y(cy, th);
+                x += ov_icon(x, cy - ih * 0.5f, ih, OV_ZL) + pgap;
+                x += draw_text_shadow(x, ty, th, txt_col, "+") + pgap;
+                x += ov_icon(x, cy - ih * 0.5f, ih, OV_RSTICK) + pgap;
+                draw_text_shadow(x, ty, th, txt_col, rlbl);
+            } else {
+                float pgap = ih * 0.22f, plus_w = ov_text_width(th, "+");
                 total = ov_icon_width(ih, OV_ZL) + pgap + plus_w + pgap;
                 for (size_t k = 0; k < sizeof potion_btns / sizeof potion_btns[0]; k++)
                     total += ov_icon_width(ih, potion_btns[k]) + (k ? pgap : 0.0f);
+                if (total > rw - 8.0f && total > 1.0f) {
+                    float s = (rw - 8.0f) / total;
+                    ih *= s;
+                    th *= s;
+                    pgap *= s;
+                    plus_w = ov_text_width(th, "+");
+                    total = ov_icon_width(ih, OV_ZL) + pgap + plus_w + pgap;
+                    for (size_t k = 0; k < sizeof potion_btns / sizeof potion_btns[0]; k++)
+                        total += ov_icon_width(ih, potion_btns[k]) + (k ? pgap : 0.0f);
+                }
+                float x = rx0 + (rw - total) * 0.5f, cy = (ry0 + ry1) * 0.5f;
+                x += ov_icon(x, cy - ih * 0.5f, ih, OV_ZL) + pgap;
+                x += draw_text_shadow(x, ov_text_vcenter_y(cy, th), th, txt_col, "+") + pgap;
+                for (size_t k = 0; k < sizeof potion_btns / sizeof potion_btns[0]; k++)
+                    x += ov_icon(x, cy - ih * 0.5f, ih, potion_btns[k]) + pgap;
             }
-            float x = rx0 + (rw - total) * 0.5f, cy = (ry0 + ry1) * 0.5f;
-            x += ov_icon(x, cy - ih * 0.5f, ih, OV_ZL) + pgap;
-            x += draw_text_shadow(x, cy - th * 0.54f, th, txt_col, "+") + pgap;
-            for (size_t k = 0; k < sizeof potion_btns / sizeof potion_btns[0]; k++)
-                x += ov_icon(x, cy - ih * 0.5f, ih, potion_btns[k]) + pgap;
         } else {
             ov_button b = i == 2 ? OV_X : i == 4 ? OV_B : OV_A;
             float iw = ov_icon_width(ih, b);
@@ -599,7 +628,7 @@ static void draw_game_key_icons(float dx, float dy, float dw, float dh)
 // Контекстная строка подсказок Switch внизу справа окна win_w x win_h: значки и подписи без подложки, как в
 // системном интерфейсе Switch (серая полупрозрачная плашка выделялась на чёрных полосах меню, особенно на OLED);
 // читаемость поверх картинки игры — за счёт мягкой тени под текстом.
-static void draw_legend(int win_w, int win_h, int focus_kind, int has_tabs)
+static void draw_legend(int win_w, int win_h, int focus_kind, int has_tabs, u32 page_kind, int n_items, int deleting)
 {
     typedef struct {
         ov_button b0, b1;
@@ -608,15 +637,33 @@ static void draw_legend(int win_w, int win_h, int focus_kind, int has_tabs)
     } hint;
     hint hs[4];
     int nh = 0;
-    if (has_tabs)
-        hs[nh++] = (hint){OV_L, OV_R, 2, g_rus ? "Вкладки" : "Tabs"};
-    if (focus_kind == GM_SLIDER || focus_kind == GM_COMBO)
-        hs[nh++] = (hint){OV_DPAD, OV_DPAD, 1, g_rus ? "Изменить" : "Adjust"};
-    if (focus_kind == GM_EDIT)
-        hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Ввод" : "Edit"};
-    else if (focus_kind != GM_SLIDER)
-        hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Выбрать" : "Select"};
-    hs[nh++] = (hint){OV_B, OV_B, 1, g_rus ? "Назад" : "Back"};
+    if (page_kind & C_CREDITS) {
+        hs[nh++] = (hint){OV_B, OV_PLUS, 2, g_rus ? "Пропустить" : "Skip"};
+    } else if (page_kind & C_POSTER_POP) {
+        hs[nh++] = (hint){OV_B, OV_B, 1, g_rus ? "Назад" : "Back"};
+    } else if (page_kind & C_FE) {
+        if (deleting) {
+            if (n_items > 0)
+                hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Удалить" : "Delete"};
+            hs[nh++] = (hint){OV_B, OV_B, 1, g_rus ? "Отмена" : "Cancel"};
+        } else if (n_items > 0) {
+            hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Выбрать" : "Select"};
+        }
+    } else {
+        if (has_tabs)
+            hs[nh++] = (hint){OV_L, OV_R, 2, g_rus ? "Вкладки" : "Tabs"};
+        if (focus_kind == GM_SLIDER || focus_kind == GM_COMBO)
+            hs[nh++] = (hint){OV_DPAD, OV_DPAD, 1, g_rus ? "Изменить" : "Adjust"};
+        if (n_items > 0) {
+            if (focus_kind == GM_EDIT)
+                hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Ввод" : "Edit"};
+            else if (focus_kind != GM_SLIDER)
+                hs[nh++] = (hint){OV_A, OV_A, 1, g_rus ? "Выбрать" : "Select"};
+        }
+        hs[nh++] = (hint){OV_B, OV_B, 1, g_rus ? "Назад" : "Back"};
+    }
+    if (!nh)
+        return;
 
     float ih = clampf((float)win_h * 0.032f, 16.0f, 44.0f);
     float margin_x = (float)win_w * 0.022f, margin_y = (float)win_h * 0.022f;
@@ -649,7 +696,6 @@ static void draw_legend(int win_w, int win_h, int focus_kind, int has_tabs)
     float bh = ih + 2.0f * pad_y;
     float bx = (float)win_w - margin_x - bw;
     float by = (float)win_h - margin_y - bh;
-    float sh = th * 0.07f > 1.0f ? th * 0.07f : 1.0f;  // сдвиг тени
 
     float x = bx + pad_x, cy = by + bh * 0.5f;
     for (int i = 0; i < nh; i++) {
@@ -661,9 +707,7 @@ static void draw_legend(int win_w, int win_h, int focus_kind, int has_tabs)
             x += ov_icon(x, cy - ih * 0.5f, ih, hs[i].b1);
         }
         x += gap_lbl;
-        float ty = cy - th * 0.54f;
-        ov_text(x + sh, ty + sh, th, OV_RGBA(0, 0, 0, 160), hs[i].label);
-        x += ov_text(x, ty, th, OV_RGBA(245, 245, 245, 255), hs[i].label);
+        x += ov_text_storybook(x, ov_text_vcenter_y(cy, th), th, OV_RGBA(250, 240, 214, 255), 1.0f, hs[i].label);
     }
 }
 
@@ -673,7 +717,21 @@ void game_menu_draw_overlay(int win_w, int win_h, float dx, float dy, float dw, 
         return;
     if (g_game_vis)
         draw_game_key_icons(dx, dy, dw, dh);
-    draw_legend(win_w, win_h, g_draw_focus_kind, g_draw_has_tabs);
+    draw_legend(win_w, win_h, g_draw_focus_kind, g_draw_has_tabs, g_draw_page_kind, g_draw_items, g_draw_deleting);
+}
+
+// Выход из режима удаления сохранения (ShFEGUIPage.AmDeleteing = false): откат DisableOptionalButtons()
+static void fe_cancel_delete(u32 page)
+{
+    static const char *const btns[] = {"btnDelete",       "btnOptions",      "ButtonSaveGame0", "ButtonSaveGame1",
+                                       "ButtonSaveGame2", "ButtonSaveGame3", "ButtonSaveGame4", "ButtonSaveGame5"};
+    uo_set_bool(page, "AmDeleteing", 0);
+    hide(member(page, "lblDeleteMsg"));
+    for (size_t i = 0; i < sizeof btns / sizeof btns[0]; i++) {
+        u32 c = member(page, btns[i]);
+        if (c && g_mem[c + g_off.menu_state] == 4)
+            g_mem[c + g_off.menu_state] = 0;  // MSAT_Blurry (снимаем MSAT_Disabled)
+    }
 }
 
 // ---------------------------------------------------------------- кадр
@@ -719,8 +777,9 @@ void game_menu_frame(unsigned bb_w, unsigned bb_h)
     g_bb_h = bb_h;
     if (page && !g_off.ok && !init_offsets(page))
         page = 0;
+    u32 pk = 0;
     if (page) {
-        u32 pk = kind_of(page);
+        pk = kind_of(page);
         if (pk & C_OPT_PAGE) {
             // Заранее правим скрытые вкладки GameTab/VideoTab (пока перелистывается страница или открыта другая
             // вкладка), чтобы на первом кадре показа вкладки не мелькали «W/S/A/D», «Reset» и «640x480».
@@ -736,7 +795,7 @@ void game_menu_frame(unsigned bb_w, unsigned bb_h)
     }
     int fi = page ? focused_item(page) : -1;
 
-    int nav[9], nav_n, tab, cursor, req_edit, point = 0;
+    int nav[9], nav_n, tab, cursor, req_edit, req_cancel_del, point = 0;
     float px = 0, py = 0;
     pthread_mutex_lock(&g_lock);
     nav_n = g_req_nav_n;
@@ -748,6 +807,8 @@ void game_menu_frame(unsigned bb_w, unsigned bb_h)
     g_req_cursor = -1;
     req_edit = g_req_edit;
     g_req_edit = 0;
+    req_cancel_del = g_req_cancel_delete;
+    g_req_cancel_delete = 0;
     if (g_point_req != g_point_done) {
         point = 1;
         px = g_point_x;
@@ -755,17 +816,43 @@ void game_menu_frame(unsigned bb_w, unsigned bb_h)
     }
     pthread_mutex_unlock(&g_lock);
 
+    int deleting = 0;
     if (page) {
         if (page != last_page)
             settle = 3;  // Bounds новой страницы считаются при её первой отрисовке
         else if (settle && !--settle && fi < 0 && cursor != 1 && g_n)
-            nav[nav_n++] = -1;  // сразу фокус на первый элемент, как на консоли
+            nav[nav_n++] = -1;  // сразу фокус на первый элемент (или NO в диалогах подтверждения)
+        // SHInGameMenuPosterPopUp открывается кликом (не Escape), но InitComponent ставит bIgnoreEscape=true,
+        // проглатывая первое нажатие B; на ShInGameMenuControls/SHPotionSelectMenu снимаем после settle.
+        if (pk & C_POSTER_POP)
+            uo_set_bool(page, "bIgnoreEscape", 0);
+        else if (!settle && (pk & (C_IG_CTRL | C_POTION_MENU)))
+            uo_set_bool(page, "bIgnoreEscape", 0);
+        if (pk & C_FE) {
+            deleting = uo_get_bool(page, "AmDeleteing") == 1;
+            if (deleting && req_cancel_del) {
+                fe_cancel_delete(page);
+                deleting = 0;
+                g_n = 0;
+                g_back_i = -1;
+                collect(page, 0);
+                fi = focused_item(page);
+                if (fi < 0 && g_n)
+                    nav[nav_n++] = -1;
+            }
+        }
         if (tab && g_tabs)
             uo_call(g_tabs, tab > 0 ? "NextPage" : "PrevPage", NULL, 0, NULL);
         if (tab && getenv("SNX_LOG_MENU"))
             fprintf(stderr, "[menu] tab %+d (%s)\n", tab, g_tabs ? uo_name(g_tabs) : "no tab control");
         for (int k = 0; k < nav_n && !tab; k++) {
-            int to = neighbor(nav[k] < 0 ? -1 : fi, nav[k]);
+            int to;
+            // Безопасный автофокус: в 2-кнопочных диалогах подтверждения (YES/NO) начинаем с NO (g_back_i),
+            // чтобы случайное двойное нажатие A не удалило сохранение и не закрыло игру.
+            if (nav[k] < 0 && g_n == 2 && g_back_i >= 0)
+                to = g_back_i;
+            else
+                to = neighbor(nav[k] < 0 ? -1 : fi, nav[k]);
             if (to >= 0 && to != fi)
                 focus(fi = to);
         }
@@ -790,11 +877,15 @@ void game_menu_frame(unsigned bb_w, unsigned bb_h)
     g_draw_open = page != 0;
     g_draw_focus_kind = fi >= 0 ? g_items[fi].kind : GM_NONE;
     g_draw_has_tabs = g_tabs != 0;
+    g_draw_page_kind = pk;
+    g_draw_items = g_n;
+    g_draw_deleting = deleting;
     last_page = page;
     pthread_mutex_lock(&g_lock);
     g_open = page != 0;
     g_focus_kind = g_draw_focus_kind;
     g_has_back = g_back_i >= 0;
+    g_deleting = deleting;
     if (g_has_back)
         g_back = g_items[g_back_i].r;
     if (point) {
@@ -833,6 +924,21 @@ int game_menu_back(game_rect *r)
         *r = g_back;
     pthread_mutex_unlock(&g_lock);
     return has;
+}
+
+int game_menu_is_deleting(void)
+{
+    pthread_mutex_lock(&g_lock);
+    int del = g_open && g_deleting;
+    pthread_mutex_unlock(&g_lock);
+    return del;
+}
+
+void game_menu_cancel_delete(void)
+{
+    pthread_mutex_lock(&g_lock);
+    g_req_cancel_delete = 1;
+    pthread_mutex_unlock(&g_lock);
 }
 
 void game_menu_nav(int dir)

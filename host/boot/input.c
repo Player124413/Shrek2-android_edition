@@ -19,14 +19,20 @@
 #include "host/boot/config.h"
 #include "host/boot/input.h"
 #include "host/boot/touch.h"
+#include "host/boot/rumble_mix.h"
+#include "platform/platform.h"
+#include "runtime/game/menu.h"
+#include "runtime/game/potion.h"
+#include "runtime/game/rumble.h"
+#include "runtime/hle/bink.h"
 #include "runtime/hle/d3d8.h"
 #include "runtime/hle/dinput8.h"
 #include "runtime/hle/overlay.h"
 #include "runtime/hle/user32.h"
-#include "runtime/game/menu.h"
 #include "runtime/rt.h"
 
-extern void (*hle_rumble_hook)(u16 low, u16 high, u32 ms);  // runtime/hle/misc.c
+extern void (*hle_rumble_hook)(u16 low, u16 high, u32 ms);               // runtime/hle/misc.c
+extern void (*hle_rumble_ev_hook)(const snx_rumble_ev *ev);              // runtime/hle/misc.c
 
 enum {
     WM_CLOSE = 0x10, WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_CHAR = 0x102, WM_SYSKEYDOWN = 0x104,
@@ -201,36 +207,45 @@ static const struct {
     {"QuickMenu", T_QUICKMENU},
 };
 
-#define SNX_INI_VERSION 3
+#define SNX_INI_VERSION 4
 static const char g_snx_default[] =
     "; Настройки порта shrekNX. Меняются здесь или прямо в игре через Quick Menu (ZL+Plus).\n"
     "[Port]\n"
-    "Version=3          ; формат файла (файл старого формата переименовывается в Snx.ini.old)\n"
+    "Version=4          ; формат файла (файл старого формата переименовывается в Snx.ini.old)\n"
     "\n"
     "[Overlay]\n"
     "ShowFPS=False       ; счётчик кадров в углу (переключается и на ходу: ZL+Minus)\n"
+    "HudAspect16x9=True  ; честный 16:9 для игрового 2D HUD без растяжения (переключается в Quick Menu)\n"
     "MenuAspect4x3=False ; страницы меню в 4:3 на широком экране (переключается в Quick Menu)\n"
+    "\n"
+    "[Video]\n"
+    "DockedResolution=1080p ; разрешение в доке Switch: 720p, 900p или 1080p (переключается в Quick Menu)\n"
     "\n"
     "; Геймпад. В игре он виден ей как джойстик: кнопки A B X Y L R ZL ZR Minus Plus LStick RStick - Joy1..Joy12,\n"
     "; крестовина - Joy13..Joy16 (вверх, вправо, вниз, влево), левый стик - JoyX/JoyY, правый - JoyU/JoyV.\n"
     "; Что они делают - в User.ini, секция [Engine.Input] (Joy1=Fire и т. д.).\n"
-    "; Здесь - второй слой: ZL+Кнопка=Клавиша, пока зажат ZL; Кнопка=Клавиша - клавиша вместо джойстика.\n"
+    "; Здесь - второй слой: удержание ZL открывает радиальное колесо зелий (правый стик - выбор), а быстрые\n"
+    "; аккорды ZL+Кнопка=Клавиша срабатывают сразу; Кнопка=Клавиша - клавиша вместо джойстика.\n"
     "; Кнопки: A B X Y L R ZL ZR Plus Minus LStick RStick DPadUp DPadDown DPadLeft DPadRight.\n"
     "; Клавиши - имена из User.ini игры: A..Z 0..9 F1..F12 NumPad0..NumPad9 Enter Escape Space Tab Up Down Left\n"
     ";   Right Home End PageUp PageDown LeftBracket RightBracket ... и LeftMouse RightMouse MiddleMouse\n"
     ";   MouseWheelUp MouseWheelDown, ToggleFPS, QuickMenu.\n"
-    "; В меню игры: стики - курсор, крестовина - к соседней кнопке меню, A - выбрать, B и Plus - назад.\n"
+    "; В меню игры: левый стик и крестовина - переход по кнопкам меню, правый стик - курсор, A - выбрать, B - назад.\n"
     "[Pad]\n"
-    "Layer=ZL           ; кнопка второго слоя (None - без слоя)\n"
-    "Plus=Escape        ; меню - клавишей: открытое с джойстика меню игра рисует без книги\n"
-    "B=Ctrl             ; прыжок - клавишей Ctrl, как на ПК: двойной прыжок и лианы (кнопка джойстика Joy2\n"
-    ";                    срабатывала через раз). B= (пусто) - снова Joy2 из User.ini\n"
-    "CameraMode=Mouse   ; камера правым стиком: Mouse - как мышь/палец, Joystick - ось JoyU/JoyV\n"
-    "MoveSpeed=1200     ; бег при полном наклоне левого стика (как клавиша W)\n"
-    "CameraSpeed=72     ; поворот камеры правым стиком (умножается ещё на скорость мыши из меню игры)\n"
+    "Layer=ZL            ; кнопка второго слоя / колеса зелий (None - без слоя)\n"
+    "Plus=Escape         ; меню - клавишей: открытое с джойстика меню игра рисует без книги\n"
+    "B=Ctrl              ; прыжок - клавишей Ctrl, как на ПК: двойной прыжок и лианы (кнопка джойстика Joy2\n"
+    ";                     срабатывала через раз). B= (пусто) - снова Joy2 из User.ini\n"
+    "CameraMode=Mouse    ; камера правым стиком: Mouse - как мышь/палец, Joystick - ось JoyU/JoyV\n"
+    "MoveSpeed=1200      ; бег при полном наклоне левого стика (как клавиша W)\n"
+    "CameraSpeed=52      ; поворот камеры правым стиком (умножается ещё на скорость мыши из меню игры)\n"
     "InvertCameraY=False\n"
-    "DeadZone=0.15      ; мёртвая зона стиков (доля хода)\n"
-    "Rumble=True        ; вибрация геймпада\n"
+    "DeadZone=0.15       ; мёртвая зона стиков (доля хода)\n"
+    "AnalogWalk=True     ; плавный переход ходьба/бег от наклона левого стика (через Joy7=Walking)\n"
+    "PotionWheel=True    ; радиальное колесо зелий при удержании ZL (переключается в Quick Menu)\n"
+    "PotionSlowMo=True   ; тактическое замедление времени (~0.22x) при открытом колесе зелий\n"
+    "Rumble=True         ; вибрация геймпада (совместимость)\n"
+    "RumbleStrength=100  ; сила вибрации 0..150%% (шаг 10%%, 0 - выкл)\n"
     "; зелья 1-9 (как цифры на клавиатуре): с ZL крестовина по часовой стрелке от верха - 1..4,\n"
     "; кнопки по часовой стрелке от X - 5..8, R - 9\n"
     "ZL+DPadUp=1\n"
@@ -245,166 +260,157 @@ static const char g_snx_default[] =
     "ZL+Minus=ToggleFPS\n"
     "ZL+Plus=QuickMenu\n";
 
+#define POTION_SLOWMO_SCALE 0.22f
+
 static char g_snx_path[1100];
 static u32 g_map[2][PB_N];  // [слой][кнопка] -> виртуальная клавиша или T_*; 0 — джойстик (в слое — ничего)
 static u32 g_held[PB_N];    // что нажала кнопка: отпускается то же, даже если сменились слой или режим
 static int g_layer_btn = -1, g_layer, g_menu;
-static float g_move_speed = 1200.0f, g_cam_speed = 72.0f, g_dead = 0.15f;
-static int g_invert_y;
+static float g_move_speed = 1200.0f, g_cam_speed = 52.0f, g_dead = 0.15f;
+static int g_invert_y, g_analog_walk = 1, g_potion_slowmo = 1, g_slowmo_want;
 // Камера правым стиком: 1 — смещениями мыши DirectInput (как камера пальцем), 0 — осью джойстика JoyU/JoyV.
 // Мышь — основной ввод игры на ПК: у оси джойстика камера на Android «пропадала» (после прыжков по кувшинкам и
 // просто через минуту-две, до захода в меню), у пальца — нет. Скорость: ось V даёт aMouseX = 20·V, мышь —
-// 1,2 на отсчёт в секунду (MouseX: Axis aMouseX Speed=6, ×0,01; UInput::ReadInput ×20/Δt), то есть
-// CameraSpeed 72 ≈ 1200 отсчётов/с при полном наклоне; ещё × «Чувствительность камеры» лаунчера (SNX_LOOK_SENS).
+// 1,2 на отсчёт в секунду (MouseX: Axis aMouseX Speed=6, ×0,01; UInput::ReadInput ×20/Δt), то есть 72 по оси
+// ≈ 1200 отсчётов/с; кривая camera_stick даёт на краю стика ×1,35 (CameraSpeed 52 ≈ 70); ещё × «Чувствительность
+// камеры» лаунчера (SNX_LOOK_SENS).
 static int g_cam_mouse = 1;
 static float g_look_sens = 1.0f;
-static int g_rumble = 1;
+static int g_docked_res = 2;  // 0: 720p (1280x720), 1: 900p (1600x900), 2: 1080p (1920x1080); доступ через __atomic_*
+static int g_docked_res_changed;
+static float g_cam_boost_t;           // таймер разгона поворота камеры на краю правого стика (0..0.25 с)
+static int g_walk_state;              // гистерезис аналоговой ходьбы (бит Joy7)
+static int g_wheel_hold, g_wheel_visible, g_wheel_suppress;
+static u32 g_wheel_press_ms, g_wheel_key;  // время нажатия ZL; отложенное отпускание клавиши '1'..'9'
+static int g_lstick_dir = -1;              // дискретное направление левого стика в меню / Quick Menu
+static u32 g_lstick_next;                  // время следующего автоповтора левого стика, мс
+#ifdef __SWITCH__
+static u32 g_nx_prev_pad_mask;
+#endif
 
-// ---------------------------------------------------------------- геймпады и вибрация (SDL_GameControllerRumble)
+static const int g_docked_dims[3][2] = {{1280, 720}, {1600, 900}, {1920, 1080}};
+static const char *const g_docked_names[3] = {"720p", "900p", "1080p"};
+
+void input_docked_res(int *w, int *h)
+{
+    int idx = __atomic_load_n(&g_docked_res, __ATOMIC_RELAXED);
+    if (idx < 0 || idx > 2)
+        idx = 2;
+    if (w)
+        *w = g_docked_dims[idx][0];
+    if (h)
+        *h = g_docked_dims[idx][1];
+}
+
+static void release_all(void);
+static int qm_is_open(void);
+
+static void potion_slowmo_stop_smooth(void)
+{
+    if (g_slowmo_want) {
+        g_slowmo_want = 0;
+        rt_clock_set_target_scale(1.0f);
+    }
+}
+
+static void potion_slowmo_reset_hard(void)
+{
+    if (g_slowmo_want || rt_clock_scale() < 0.999f) {
+        g_slowmo_want = 0;
+        rt_clock_reset_scale();
+    }
+    if (game_potion_slowmo_aura() > 0.0f)
+        game_potion_set_slowmo_aura(0.0f);
+}
+
+static void potion_slowmo_sync(int in_cinematic)
+{
+    if (g_menu || qm_is_open() || in_cinematic) {
+        potion_slowmo_reset_hard();
+        return;
+    }
+    int want = g_wheel_visible && g_potion_slowmo && game_potion_can_use();
+    if (want != g_slowmo_want) {
+        g_slowmo_want = want;
+        rt_clock_set_target_scale(want ? POTION_SLOWMO_SCALE : 1.0f);
+    }
+    float cur_scale = rt_clock_scale();
+    if (cur_scale < 0.999f) {
+        float aura = (1.0f - cur_scale) / (1.0f - POTION_SLOWMO_SCALE);
+        game_potion_set_slowmo_aura(aura);
+    } else if (game_potion_slowmo_aura() > 0.0f) {
+        game_potion_set_slowmo_aura(0.0f);
+    }
+}
+
+static void wheel_hide(void)
+{
+    if (g_wheel_visible) {
+        g_wheel_visible = 0;
+        game_potion_set_wheel(0, 0.0f, 0.0f);
+    }
+    potion_slowmo_stop_smooth();
+}
+
+void input_on_focus(int focused)
+{
+    if (!focused) {
+        g_wheel_hold = g_wheel_suppress = 0;
+        wheel_hide();
+        potion_slowmo_reset_hard();
+    }
+}
+
+// ---------------------------------------------------------------- геймпады и вибрация (rumble_mix + SDL)
 static pthread_mutex_t g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
-static u16 g_rmb_low, g_rmb_high;
-static u32 g_rmb_ms, g_rmb_seq, g_rmb_done;
+
+static int sdl_rumble_sink(u16 low, u16 high, u32 ms, void *ctx)
+{
+    (void)ctx;
+    static int logged;
+    int n = 0, ok = 0;
+    pthread_mutex_lock(&g_pad_lock);
+    for (int i = 0; i < MAX_PADS; i++)
+        if (g_pads[i].gc) {
+            n++;
+            ok += SDL_GameControllerRumble(g_pads[i].gc, low, high, ms) == 0;
+        }
+    pthread_mutex_unlock(&g_pad_lock);
+    if ((low || high) && logged < 3) {
+        logged++;
+        fprintf(stderr, "[pad] rumble %04x/%04x %u ms: %d of %d pads%s%s\n", low, high, ms, ok, n,
+                ok < n ? ", " : "", ok < n ? SDL_GetError() : "");
+    }
+    return ok;
+}
+
+static void on_pad_disconnected_autopause(void)
+{
+    memset(g_axis, 0, sizeof g_axis);
+    g_trig[0] = g_trig[1] = 0;
+    g_layer = 0;
+    g_walk_state = 0;
+    g_cam_boost_t = 0.0f;
+    g_wheel_hold = g_wheel_suppress = 0;
+    wheel_hide();
+    potion_slowmo_reset_hard();
+    release_all();
+    rumble_mix_stop_all(0);
+    if (!g_menu && !qm_is_open()) {
+        fprintf(stderr, "[pad] controller disconnected during gameplay -> auto-pause\n");
+        key(0x1B, 1);
+        key(0x1B, 0);
+    }
+}
 
 void input_rumble(unsigned short low_freq, unsigned short high_freq, unsigned int duration_ms)
 {
-    pthread_mutex_lock(&g_pad_lock);
-    if (!g_rumble && (low_freq || high_freq)) {
-        pthread_mutex_unlock(&g_pad_lock);
-        return;
-    }
-    g_rmb_low = (u16)low_freq;
-    g_rmb_high = (u16)high_freq;
-    g_rmb_ms = (u32)duration_ms;
-    g_rmb_seq++;
-    pthread_mutex_unlock(&g_pad_lock);
+    rumble_mix_push_legacy((u16)low_freq, (u16)high_freq, (u32)duration_ms);
 }
 
-int input_rumble_enabled(void)
-{
-    pthread_mutex_lock(&g_pad_lock);
-    int on = g_rumble;
-    pthread_mutex_unlock(&g_pad_lock);
-    return on;
-}
+int input_rumble_enabled(void) { return rumble_mix_enabled(); }
 
-void input_set_rumble_enabled(int on)
-{
-    pthread_mutex_lock(&g_pad_lock);
-    g_rumble = on != 0;
-    if (!g_rumble) {
-        g_rmb_low = g_rmb_high = 0;
-        g_rmb_ms = 0;
-        g_rmb_seq++;
-    }
-    pthread_mutex_unlock(&g_pad_lock);
-}
-
-#ifdef __SWITCH__
-// Вибрация Switch напрямую через hid libnx. SDL 2.28 devkitPro на консоли сообщает «rumble no» для всех слотов, а
-// SDL_GameControllerRumble отвечает успехом без вибрации (проверено на Switch в портативе). Устройства вибрации
-// берутся у портатива (две половинки Joy-Con) и у игрока 1 (Pro Controller, пара или одиночный Joy-Con) и
-// перезапрашиваются при смене стиля контроллера; длительность отсчитывает rumble_tick.
-typedef struct {
-    u32 style;
-    int n;
-    HidVibrationDeviceHandle h[2];
-} nx_vib;
-static nx_vib g_vib[2];  // [0] портатив, [1] игрок 1
-static u64 g_vib_stop_ns;
-static int g_vib_on;
-
-static int nx_vib_prepare(nx_vib *v, HidNpadIdType id)
-{
-    u32 st = hidGetNpadStyleSet(id);
-    if (st == v->style)
-        return v->n;
-    v->style = st;
-    v->n = 0;
-    HidNpadStyleTag tag;
-    int n;
-    if (st & HidNpadStyleTag_NpadHandheld)
-        tag = HidNpadStyleTag_NpadHandheld, n = 2;
-    else if (st & HidNpadStyleTag_NpadFullKey)
-        tag = HidNpadStyleTag_NpadFullKey, n = 1;
-    else if (st & HidNpadStyleTag_NpadJoyDual)
-        tag = HidNpadStyleTag_NpadJoyDual, n = 2;
-    else if (st & HidNpadStyleTag_NpadJoyLeft)
-        tag = HidNpadStyleTag_NpadJoyLeft, n = 1;
-    else if (st & HidNpadStyleTag_NpadJoyRight)
-        tag = HidNpadStyleTag_NpadJoyRight, n = 1;
-    else
-        return 0;
-    if (R_SUCCEEDED(hidInitializeVibrationDevices(v->h, n, id, tag)))
-        v->n = n;
-    return v->n;
-}
-
-// Сила моторов 0..1 -> всем подключённым; возвращает число моторов, принявших значение
-static int nx_vib_send(float amp_low, float amp_high)
-{
-    // частоты — штатные для «удара» Joy-Con (160 и 320 Гц)
-    HidVibrationValue v = {.amp_low = amp_low, .freq_low = 160.0f, .amp_high = amp_high, .freq_high = 320.0f};
-    HidVibrationValue vals[2] = {v, v};
-    static const HidNpadIdType ids[2] = {HidNpadIdType_Handheld, HidNpadIdType_No1};
-    int sent = 0;
-    for (int i = 0; i < 2; i++) {
-        int n = nx_vib_prepare(&g_vib[i], ids[i]);
-        if (n && R_SUCCEEDED(hidSendVibrationValues(g_vib[i].h, vals, n)))
-            sent += n;
-    }
-    return sent;
-}
-#endif
-
-// Вызывается в главном потоке из input_tick(). Мак, Linux и Android — SDL_GameControllerRumble (исполняется в потоке
-// событий SDL), Switch — hid libnx.
-static void rumble_tick(void)
-{
-    u16 low = 0, high = 0;
-    u32 ms = 0;
-    int pending = 0;
-    pthread_mutex_lock(&g_pad_lock);
-    if (g_rmb_seq != g_rmb_done) {
-        low = g_rmb_low;
-        high = g_rmb_high;
-        ms = g_rmb_ms;
-        g_rmb_done = g_rmb_seq;
-        pending = 1;
-    }
-#ifdef __SWITCH__
-    pthread_mutex_unlock(&g_pad_lock);
-    u64 now = rt_ticks_ns();
-    if (pending) {
-        static int logged;  // первые импульсы — в лог: видно, приняли ли их моторы
-        int ok = nx_vib_send(low / 65535.0f, high / 65535.0f);
-        g_vib_on = (low || high) && ms;
-        g_vib_stop_ns = now + (u64)ms * 1000000u;
-        if ((low || high) && logged < 3) {
-            logged++;
-            fprintf(stderr, "[pad] rumble %04x/%04x %u ms: %d motors (hid)\n", low, high, ms, ok);
-        }
-    } else if (g_vib_on && now >= g_vib_stop_ns) {
-        g_vib_on = 0;
-        nx_vib_send(0.0f, 0.0f);
-    }
-    return;
-#endif
-    if (pending) {
-        static int logged;  // первые импульсы — в лог: видно, дошёл ли запрос до SDL и принял ли его драйвер
-        int n = 0, ok = 0;
-        for (int i = 0; i < MAX_PADS; i++)
-            if (g_pads[i].gc) {
-                n++;
-                ok += SDL_GameControllerRumble(g_pads[i].gc, low, high, ms) == 0;
-            }
-        if ((low || high) && logged < 3) {
-            logged++;
-            fprintf(stderr, "[pad] rumble %04x/%04x %u ms: %d of %d pads%s%s\n", low, high, ms, ok, n,
-                    ok < n ? ", " : "", ok < n ? SDL_GetError() : "");
-        }
-    }
-    pthread_mutex_unlock(&g_pad_lock);
-}
+void input_set_rumble_enabled(int on) { rumble_mix_set_enabled(on); }
 
 static int pad_button_of(const char *n)
 {
@@ -482,11 +488,21 @@ static int load_settings(const char *text, const char *src)
 {
     memset(g_map, 0, sizeof g_map);
     g_layer_btn = -1;
-    g_rumble = 1;
-    d3d8_set_menu_aspect(0);  // умолчание для Snx.ini v2 без ключа MenuAspect4x3
+    g_cam_speed = 52.0f;
+    g_move_speed = 1200.0f;
+    g_dead = 0.15f;
+    g_invert_y = 0;
+    g_analog_walk = 1;
+    g_potion_slowmo = 1;
+    __atomic_store_n(&g_docked_res, 2, __ATOMIC_RELAXED);  // по умолчанию 1080p
+    d3d8_set_menu_aspect(0);   // умолчание для Snx.ini v2 без ключа MenuAspect4x3
+    d3d8_set_hud_aspect(1);    // умолчание: честный 16:9 HUD включён
+    game_potion_set_enabled(1);
+    int rmb_bool = 1, rmb_has_str = 0, rmb_str = 100;
     // Умолчание для существующих Snx.ini версии 2 без строки ZL+Plus=QuickMenu (перекрывается строкой из файла)
     g_map[1][SDL_CONTROLLER_BUTTON_START] = T_QUICKMENU;
-    int pad = 0, version = 0;  // pad: секция [Pad]
+    enum { SEC_OTHER, SEC_PAD, SEC_VIDEO };
+    int sec_id = SEC_OTHER, version = 0;
     for (const char *p = text; *p;) {
         const char *e = strchr(p, '\n');
         size_t n = e ? (size_t)(e - p) : strlen(p);
@@ -498,18 +514,32 @@ static int load_settings(const char *text, const char *src)
             *c = 0;
         char *sec = trim(ln);
         if (*sec == '[') {
-            pad = !strncasecmp(sec, "[Pad]", 5);
+            sec_id = !strncasecmp(sec, "[Pad]", 5)     ? SEC_PAD
+                     : !strncasecmp(sec, "[Video]", 7) ? SEC_VIDEO
+                                                       : SEC_OTHER;
             continue;
         }
         if (!eq || (c && c < eq))
             continue;
         *eq = 0;
         char *k = trim(ln), *v = trim(eq + 1);
-        if (!pad) {
+        if (sec_id == SEC_VIDEO) {
+            if (!strcasecmp(k, "DockedResolution")) {
+                int idx = !strcasecmp(v, "720p") || !strcmp(v, "720")    ? 0
+                          : !strcasecmp(v, "900p") || !strcmp(v, "900")  ? 1
+                          : !strcasecmp(v, "1080p") || !strcmp(v, "1080") ? 2
+                                                                          : 2;
+                __atomic_store_n(&g_docked_res, idx, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
+        if (sec_id == SEC_OTHER) {
             if (!strcasecmp(k, "ShowFPS"))
                 d3d8_set_fps_overlay(is_true(v));
             else if (!strcasecmp(k, "MenuAspect4x3"))
                 d3d8_set_menu_aspect(is_true(v));
+            else if (!strcasecmp(k, "HudAspect16x9"))
+                d3d8_set_hud_aspect(is_true(v));
             else if (!strcasecmp(k, "Version"))
                 version = atoi(v);
             continue;
@@ -531,8 +561,25 @@ static int load_settings(const char *text, const char *src)
             g_cam_mouse = strcasecmp(v, "Joystick") != 0;
             continue;
         }
+        if (!strcasecmp(k, "AnalogWalk")) {
+            g_analog_walk = is_true(v);
+            continue;
+        }
+        if (!strcasecmp(k, "PotionWheel")) {
+            game_potion_set_enabled(is_true(v));
+            continue;
+        }
+        if (!strcasecmp(k, "PotionSlowMo")) {
+            g_potion_slowmo = is_true(v);
+            continue;
+        }
         if (!strcasecmp(k, "Rumble")) {
-            g_rumble = is_true(v);
+            rmb_bool = is_true(v);
+            continue;
+        }
+        if (!strcasecmp(k, "RumbleStrength")) {
+            rmb_str = atoi(v);
+            rmb_has_str = 1;
             continue;
         }
         char *plus = strchr(k, '+');
@@ -545,6 +592,7 @@ static int load_settings(const char *text, const char *src)
     }
     if (g_dead < 0.0f || g_dead > 0.9f)
         g_dead = 0.15f;
+    rumble_mix_set_strength(rmb_has_str ? rmb_str : (rmb_bool ? 100 : 0));
     return version == SNX_INI_VERSION;
 }
 
@@ -553,7 +601,9 @@ static void input_load(const char *user_dir)
     char old[1100];
     snprintf(g_snx_path, sizeof g_snx_path, "%s/System/Snx.ini", user_dir);
     ov_set_draw_hook(qm_draw);
-    hle_rumble_hook = input_rumble;
+    rumble_mix_set_sdl_sink(sdl_rumble_sink, NULL);
+    hle_rumble_ev_hook = rumble_mix_push;
+    hle_rumble_hook = rumble_mix_push_legacy;
     FILE *f = fopen(g_snx_path, "rb");
     if (f) {
         char *text = calloc(1, 64 << 10);
@@ -657,6 +707,10 @@ static void back(int down)
     game_rect r;
     if (!down) {
         click_release();
+        return;
+    }
+    if (game_menu_is_deleting()) {
+        game_menu_cancel_delete();
         return;
     }
     if (game_menu_back(&r)) {
@@ -793,8 +847,35 @@ static void pad_button(int b, int down)
 {
     if (b < 0 || b >= PB_N)
         return;
-    if (b == g_layer_btn)
+    if (b == g_layer_btn) {
         g_layer = down;
+        if (b == PB_ZL && !g_menu && !qm_is_open()) {
+            if (down) {
+                if (game_potion_enabled()) {
+                    g_wheel_hold = 1;
+                    g_wheel_suppress = 0;
+                    g_wheel_visible = 0;
+                    g_wheel_press_ms = SDL_GetTicks();
+                }
+            } else {
+                if (g_wheel_visible) {
+                    int slot = game_potion_selected_slot();
+                    wheel_hide();
+                    if (slot >= 0 && slot < GAME_POTION_COUNT) {
+                        u32 vk = (u32)('1' + slot);
+                        key(vk, 1);
+                        g_wheel_key = vk;
+                    }
+                }
+                g_wheel_hold = 0;
+                g_wheel_suppress = 0;
+            }
+        } else if (!down && b == PB_ZL) {
+            wheel_hide();
+            g_wheel_hold = 0;
+            g_wheel_suppress = 0;
+        }
+    }
     if (qm_is_open()) {
         // Пока открыто Quick Menu, ввод геймпада перехватывается и не уходит в игру/меню игры
         if (down) {
@@ -813,6 +894,44 @@ static void pad_button(int b, int down)
             g_qm_dir = -1;
         }
         return;
+    }
+    if (down && !g_menu && b != SDL_CONTROLLER_BUTTON_BACK && (bink_is_playing() || game_rumble_in_cutscene()))
+        ov_notify_skip_activity();
+    // Поправка #5: радиальное колесо зелий на удержание ZL и совместимость с быстрыми аккордами ZL+кнопка.
+    // ZL+Plus (Quick Menu) и ZL+Minus (FPS) всегда работают и закрывают колесо; пока колесо не показано (<120 мс
+    // и правый стик в центре), аккорды ZL+кнопка срабатывают сразу и подавляют колесо на это удержание;
+    // когда колесо открыто — B отменяет, A применяет только выбранный сектор (при пустом выборе игнорируется).
+    if (!g_menu && g_layer && b != g_layer_btn && g_wheel_hold) {
+        u32 lt = g_map[1][b];
+        if (lt == T_QUICKMENU || lt == T_FPS) {
+            if (down) {
+                g_wheel_suppress = 1;
+                wheel_hide();
+            }
+        } else if (g_wheel_visible) {
+            if (!down) {
+                // Если кнопка была зажата до открытия колеса, проваливаемся к штатному отпусканию g_held[b]
+                if (!g_held[b])
+                    return;
+            } else {
+                if (b == SDL_CONTROLLER_BUTTON_B) {
+                    g_wheel_suppress = 1;
+                    wheel_hide();
+                } else if (b == SDL_CONTROLLER_BUTTON_A) {
+                    int slot = game_potion_selected_slot();
+                    if (slot >= 0 && slot < GAME_POTION_COUNT) {
+                        u32 vk = (u32)('1' + slot);
+                        key(vk, 1);
+                        g_wheel_key = vk;
+                        g_wheel_suppress = 1;
+                        wheel_hide();
+                    }
+                }
+                return;
+            }
+        } else if (down && lt) {
+            g_wheel_suppress = 1;
+        }
     }
     if (down) {
         if (g_held[b])
@@ -871,12 +990,15 @@ static float pad_axis(int a)
 }
 
 // ---------------------------------------------------------------- Quick Menu порта (поверх игры через overlay.c)
-enum { QM_FPS, QM_MENU_ASPECT, QM_INVERT_Y, QM_CAM_SPEED, QM_MOVE_SPEED, QM_DEADZONE, QM_RUMBLE, QM_COUNT };
+enum {
+    QM_FPS, QM_HUD_ASPECT, QM_MENU_ASPECT, QM_DOCKED_RES, QM_POTION_WHEEL, QM_POTION_SLOWMO, QM_INVERT_Y,
+    QM_CAM_SPEED, QM_MOVE_SPEED, QM_DEADZONE, QM_RUMBLE, QM_COUNT
+};
 
 static pthread_mutex_t g_qm_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     int open, sel;
-    int invert_y, rumble;
+    int invert_y, rumble_pct, docked_res, potion_wheel, potion_slowmo;
     float cam_speed, move_speed, dead;
 } g_qm;
 
@@ -890,13 +1012,18 @@ static int qm_is_open(void)
 
 static void qm_sync_snapshot(void)
 {
-    int rmb = input_rumble_enabled();
+    int rmb = rumble_mix_strength();
+    int dres = __atomic_load_n(&g_docked_res, __ATOMIC_RELAXED);
+    int pw = game_potion_enabled();
     pthread_mutex_lock(&g_qm_lock);
     g_qm.invert_y = g_invert_y;
     g_qm.cam_speed = g_cam_speed;
     g_qm.move_speed = g_move_speed;
     g_qm.dead = g_dead;
-    g_qm.rumble = rmb;
+    g_qm.rumble_pct = rmb;
+    g_qm.docked_res = dres;
+    g_qm.potion_wheel = pw;
+    g_qm.potion_slowmo = g_potion_slowmo;
     pthread_mutex_unlock(&g_qm_lock);
 }
 
@@ -918,8 +1045,24 @@ static void qm_save_one(int item)
     case QM_FPS:
         qm_save_key("Overlay", "ShowFPS", d3d8_fps_overlay() ? "True" : "False");
         break;
+    case QM_HUD_ASPECT:
+        qm_save_key("Overlay", "HudAspect16x9", d3d8_hud_aspect() ? "True" : "False");
+        break;
     case QM_MENU_ASPECT:
         qm_save_key("Overlay", "MenuAspect4x3", d3d8_menu_aspect() ? "True" : "False");
+        break;
+    case QM_DOCKED_RES: {
+        int idx = __atomic_load_n(&g_docked_res, __ATOMIC_RELAXED);
+        if (idx < 0 || idx > 2)
+            idx = 2;
+        qm_save_key("Video", "DockedResolution", g_docked_names[idx]);
+        break;
+    }
+    case QM_POTION_WHEEL:
+        qm_save_key("Pad", "PotionWheel", game_potion_enabled() ? "True" : "False");
+        break;
+    case QM_POTION_SLOWMO:
+        qm_save_key("Pad", "PotionSlowMo", g_potion_slowmo ? "True" : "False");
         break;
     case QM_INVERT_Y:
         qm_save_key("Pad", "InvertCameraY", g_invert_y ? "True" : "False");
@@ -936,9 +1079,13 @@ static void qm_save_one(int item)
         snprintf(buf, sizeof buf, "%.2f", g_dead);
         qm_save_key("Pad", "DeadZone", buf);
         break;
-    case QM_RUMBLE:
-        qm_save_key("Pad", "Rumble", input_rumble_enabled() ? "True" : "False");
+    case QM_RUMBLE: {
+        int pct = rumble_mix_strength();
+        snprintf(buf, sizeof buf, "%d", pct);
+        qm_save_key("Pad", "RumbleStrength", buf);
+        qm_save_key("Pad", "Rumble", pct > 0 ? "True" : "False");
         break;
+    }
     default: break;
     }
 }
@@ -951,19 +1098,31 @@ static void qm_toggle(void)
     g_qm.open = now_open;
     pthread_mutex_unlock(&g_qm_lock);
     g_qm_dir = -1;
+    g_lstick_dir = -1;
     if (now_open) {
+        g_docked_res_changed = 0;
+        g_wheel_hold = g_wheel_suppress = 0;
+        wheel_hide();
+        potion_slowmo_reset_hard();
+        rumble_mix_stop_all(1);
         release_all();
         g_nav_dir = -1;
         qm_sync_snapshot();
-    } else if (!g_menu) {
-        g_joy_frozen = 0;
+    } else {
+        if (!g_menu)
+            g_joy_frozen = 0;
+        if (g_docked_res_changed) {
+            g_docked_res_changed = 0;
+            if (plat_is_docked())
+                plat_mark_mode_dirty();
+        }
     }
 }
 
 // dir: 0 вверх, 1 вниз, 2 влево, 3 вправо, 4 A (переключить)
 static void qm_adjust(int dir)
 {
-    int sel, changed = 0;
+    int sel, changed = 0, play_ui_tick = 1;
     pthread_mutex_lock(&g_qm_lock);
     if (dir == 0)
         g_qm.sel = (g_qm.sel + QM_COUNT - 1) % QM_COUNT;
@@ -971,15 +1130,43 @@ static void qm_adjust(int dir)
         g_qm.sel = (g_qm.sel + 1) % QM_COUNT;
     sel = g_qm.sel;
     pthread_mutex_unlock(&g_qm_lock);
-    if (dir < 2)
+    if (dir < 2) {
+        rumble_mix_ui_tick(0);
         return;
+    }
     switch (sel) {
     case QM_FPS:
         d3d8_set_fps_overlay(!d3d8_fps_overlay());
         changed = 1;
         break;
+    case QM_HUD_ASPECT:
+        d3d8_set_hud_aspect(!d3d8_hud_aspect());
+        changed = 1;
+        break;
     case QM_MENU_ASPECT:
         d3d8_set_menu_aspect(!d3d8_menu_aspect());
+        changed = 1;
+        break;
+    case QM_DOCKED_RES: {
+        int cur = __atomic_load_n(&g_docked_res, __ATOMIC_RELAXED);
+        int nxt = dir == 2 ? (cur + 2) % 3 : (cur + 1) % 3;
+        if (nxt != cur) {
+            __atomic_store_n(&g_docked_res, nxt, __ATOMIC_RELAXED);
+            g_docked_res_changed = 1;
+            changed = 1;
+        }
+        break;
+    }
+    case QM_POTION_WHEEL:
+        game_potion_set_enabled(!game_potion_enabled());
+        if (!game_potion_enabled())
+            potion_slowmo_reset_hard();
+        changed = 1;
+        break;
+    case QM_POTION_SLOWMO:
+        g_potion_slowmo = !g_potion_slowmo;
+        if (!g_potion_slowmo)
+            potion_slowmo_reset_hard();
         changed = 1;
         break;
     case QM_INVERT_Y:
@@ -1017,16 +1204,28 @@ static void qm_adjust(int dir)
         }
         break;
     case QM_RUMBLE: {
-        int on = !input_rumble_enabled();
-        input_set_rumble_enabled(on);
-        if (on)
-            input_rumble(0x5000u, 0x8000u, 120u);
-        changed = 1;
+        int prev = rumble_mix_strength();
+        if (dir == 4) {
+            rumble_mix_set_enabled(prev == 0);
+        } else {
+            int nxt = prev + (dir == 3 ? 10 : -10);
+            nxt = nxt < 0 ? 0 : nxt > 150 ? 150 : nxt;
+            rumble_mix_set_strength(nxt);
+        }
+        int cur = rumble_mix_strength();
+        if (cur != prev) {
+            changed = 1;
+            play_ui_tick = 0;
+            if (cur > 0)
+                rumble_mix_push_legacy(0x4000u, 0x7000u, 90u);
+        }
         break;
     }
     default: break;
     }
     if (changed) {
+        if (play_ui_tick)
+            rumble_mix_ui_tick(1);
         qm_sync_snapshot();
         qm_save_one(sel);
     }
@@ -1039,7 +1238,7 @@ static void qm_draw(int w, int h)
 {
     if (w <= 0 || h <= 0)
         return;
-    int open, sel, invert_y, rumble;
+    int open, sel, invert_y, rumble_pct, docked_res, potion_wheel, potion_slowmo;
     float cam_speed, move_speed, dead;
     pthread_mutex_lock(&g_qm_lock);
     open = g_qm.open;
@@ -1048,17 +1247,25 @@ static void qm_draw(int w, int h)
     cam_speed = g_qm.cam_speed;
     move_speed = g_qm.move_speed;
     dead = g_qm.dead;
-    rumble = g_qm.rumble;
+    rumble_pct = g_qm.rumble_pct;
+    docked_res = g_qm.docked_res;
+    potion_wheel = g_qm.potion_wheel;
+    potion_slowmo = g_qm.potion_slowmo;
     pthread_mutex_unlock(&g_qm_lock);
     if (!open)
         return;
 
     int fps = d3d8_fps_overlay();
+    int hud_aspect = d3d8_hud_aspect();
     int menu_aspect = d3d8_menu_aspect();
     int rus = game_menu_is_rus();
     static const char *const labels[QM_COUNT][2] = {
         [QM_FPS] = {"Show FPS", "Счётчик кадров"},
+        [QM_HUD_ASPECT] = {"HUD 16:9", "HUD 16:9"},
         [QM_MENU_ASPECT] = {"Menu Aspect 4:3", "Меню 4:3"},
+        [QM_DOCKED_RES] = {"Docked Res", "Разрешение в доке"},
+        [QM_POTION_WHEEL] = {"Potion Wheel", "Колесо зелий"},
+        [QM_POTION_SLOWMO] = {"Potion Slow-Mo", "Замедление колеса"},
         [QM_INVERT_Y] = {"Invert Camera Y", "Инверсия камеры Y"},
         [QM_CAM_SPEED] = {"Camera Speed", "Скорость камеры"},
         [QM_MOVE_SPEED] = {"Move Speed", "Скорость бега"},
@@ -1067,10 +1274,10 @@ static void qm_draw(int w, int h)
     };
 
     float sc = qm_clamp((float)h / 720.0f, 0.65f, 1.55f);
-    float pad_x = 24.0f * sc, pad_y = 18.0f * sc;
-    float hdr_h = 44.0f * sc, row_h = 38.0f * sc, ftr_h = 38.0f * sc;
-    float title_h = 24.0f * sc, text_h = 20.0f * sc, icon_h = 19.0f * sc;
-    float cw = qm_clamp((float)w * 0.48f, 360.0f * sc, 620.0f * sc);
+    float pad_x = 28.0f * sc, pad_y = 18.0f * sc;
+    float hdr_h = 46.0f * sc, row_h = 35.0f * sc, ftr_h = 40.0f * sc;
+    float title_h = 22.5f * sc, text_h = 18.0f * sc, val_h = 16.5f * sc, icon_h = 18.5f * sc;
+    float cw = qm_clamp((float)w * 0.50f, 440.0f * sc, 640.0f * sc);
     if (cw > (float)w - 28.0f)
         cw = (float)w - 28.0f;
     float ch = pad_y * 2.0f + hdr_h + QM_COUNT * row_h + ftr_h;
@@ -1083,49 +1290,114 @@ static void qm_draw(int w, int h)
         ftr_h *= k;
         title_h *= k;
         text_h *= k;
+        val_h *= k;
         icon_h *= k;
         ch = (float)h - 24.0f;
     }
     float cx = ((float)w - cw) * 0.5f, cy = ((float)h - ch) * 0.5f;
+    float mid_x = cx + cw * 0.5f;
 
-    ov_rect(0.0f, 0.0f, (float)w, (float)h, OV_RGBA(0, 0, 0, 120));
-    ov_rect(cx - 2.0f, cy - 2.0f, cw + 4.0f, ch + 4.0f, OV_RGBA(130, 195, 85, 220));
-    ov_rect(cx, cy, cw, ch, OV_RGBA(18, 22, 28, 238));
+    // 1. Тёплое затемнение эспрессо и сказочно-дубовая панель таверны с двойной золотой рамкой и заклёпками
+    ov_rect(0.0f, 0.0f, (float)w, (float)h, OV_RGBA(14, 9, 4, 132));
+    ov_vignette(w, h, 96.0f * sc, OV_RGBA(12, 6, 2, 128), 0, 1.0f);
+    ov_wood_panel(cx, cy, cw, ch, 14.0f * sc, 1.0f, OV_RGBA(224, 180, 88, 248), 1);
 
-    const char *title = rus ? "shrekNX - Быстрое меню" : "shrekNX - Quick Menu";
-    ov_text(cx + pad_x, cy + pad_y + (hdr_h - title_h) * 0.35f, title_h, OV_RGBA(180, 235, 130, 255), title);
-    ov_rect(cx + pad_x, cy + pad_y + hdr_h - 4.0f * sc, cw - 2.0f * pad_x, 1.5f, OV_RGBA(130, 195, 85, 120));
+    // 2. Тёплый золотой заголовок с латунными ромбиками и орнаментальным разделителем
+    const char *title = rus ? "shrekNX \xE2\x80\x94 Быстрое меню" : "shrekNX \xE2\x80\x94 Quick Menu";
+    float title_cy = cy + pad_y + hdr_h * 0.44f;
+    float title_w = ov_text_width(title_h, title);
+    ov_glow(mid_x, title_cy, title_w * 0.65f, hdr_h * 0.55f, OV_RGBA(226, 174, 72, 42));
+    ov_text_storybook_centered(mid_x, title_cy, title_h, OV_RGBA(252, 226, 142, 255), 1.0f, title);
+    float d_off = title_w * 0.5f + 16.0f * sc;
+    if (d_off + 8.0f * sc < cw * 0.5f - pad_x) {
+        ov_diamond(mid_x - d_off, title_cy, 4.4f * sc, OV_RGBA(96, 64, 22, 240));
+        ov_diamond(mid_x - d_off, title_cy, 2.7f * sc, OV_RGBA(248, 214, 122, 255));
+        ov_diamond(mid_x + d_off, title_cy, 4.4f * sc, OV_RGBA(96, 64, 22, 240));
+        ov_diamond(mid_x + d_off, title_cy, 2.7f * sc, OV_RGBA(248, 214, 122, 255));
+    }
+    float div1_y = cy + pad_y + hdr_h - 4.0f * sc;
+    ov_rect(cx + pad_x, div1_y, cw - 2.0f * pad_x, 1.5f, OV_RGBA(198, 154, 72, 170));
+    ov_rect(cx + pad_x, div1_y + 1.5f, cw - 2.0f * pad_x, 1.0f, OV_RGBA(24, 13, 5, 190));
+    ov_diamond(mid_x, div1_y + 0.8f, 3.8f * sc, OV_RGBA(232, 188, 96, 235));
 
-    float y0 = cy + pad_y + hdr_h;
+    // 3. Строки настроек со скруглённой янтарно-болотной плашкой выделения и шильдиками значений
+    float y0 = cy + pad_y + hdr_h + 2.0f * sc;
+    float pill_h = row_h - 8.0f * sc;
+    float min_bool_w = 72.0f * sc;
+    float min_num_w = 104.0f * sc;
     for (int i = 0; i < QM_COUNT; i++) {
         float ry = y0 + (float)i * row_h;
-        if (i == sel)
-            ov_rect(cx + pad_x * 0.5f, ry + 2.0f, cw - pad_x, row_h - 4.0f, OV_RGBA(95, 160, 60, 135));
-        u32 col_lbl = i == sel ? OV_RGBA(255, 255, 255, 255) : OV_RGBA(215, 220, 228, 255);
-        ov_text(cx + pad_x, ry + (row_h - text_h) * 0.5f, text_h, col_lbl, labels[i][rus]);
+        float rcy = ry + row_h * 0.5f;
+        int is_sel = (i == sel);
+        if (is_sel) {
+            ov_pill_badge(cx + pad_x * 0.56f, ry + 2.0f * sc, cw - pad_x * 1.12f, row_h - 4.0f * sc,
+                          OV_RGBA(94, 120, 42, 196), OV_RGBA(244, 206, 108, 244), 1.0f);
+            ov_diamond(cx + pad_x - 3.5f * sc, rcy, 3.6f * sc, OV_RGBA(254, 228, 138, 255));
+        } else if ((i & 1) == 1) {
+            ov_rrect(cx + pad_x * 0.62f, ry + 2.5f * sc, cw - pad_x * 1.24f, row_h - 5.0f * sc, 6.0f * sc,
+                     OV_RGBA(24, 14, 7, 62));
+        }
+        u32 col_lbl = is_sel ? OV_RGBA(255, 249, 232, 255) : OV_RGBA(236, 222, 192, 242);
+        ov_text_storybook(cx + pad_x + 6.5f * sc, ov_text_vcenter_y(rcy, text_h), text_h, col_lbl, 1.0f,
+                          labels[i][rus]);
 
         char val[32];
-        u32 col_val = i == sel ? OV_RGBA(255, 240, 150, 255) : OV_RGBA(185, 200, 215, 255);
-        int is_bool = (i == QM_FPS || i == QM_MENU_ASPECT || i == QM_INVERT_Y || i == QM_RUMBLE);
+        u32 b_fill = is_sel ? OV_RGBA(110, 74, 26, 234) : OV_RGBA(48, 30, 16, 218);
+        u32 b_rim = is_sel ? OV_RGBA(250, 220, 128, 252) : OV_RGBA(186, 144, 68, 205);
+        u32 col_val = is_sel ? OV_RGBA(255, 246, 216, 255) : OV_RGBA(244, 228, 192, 248);
+        int is_bool = (i == QM_FPS || i == QM_HUD_ASPECT || i == QM_MENU_ASPECT || i == QM_POTION_WHEEL ||
+                       i == QM_POTION_SLOWMO || i == QM_INVERT_Y);
         if (is_bool) {
-            int on = i == QM_FPS ? fps : i == QM_MENU_ASPECT ? menu_aspect : i == QM_INVERT_Y ? invert_y : rumble;
+            int on = i == QM_FPS ? fps : i == QM_HUD_ASPECT ? hud_aspect : i == QM_MENU_ASPECT ? menu_aspect
+                     : i == QM_POTION_WHEEL ? potion_wheel : i == QM_POTION_SLOWMO ? potion_slowmo : invert_y;
             snprintf(val, sizeof val, "%s", on ? (rus ? "Вкл" : "On") : (rus ? "Выкл" : "Off"));
-            col_val = on ? OV_RGBA(150, 235, 110, 255) : OV_RGBA(175, 180, 190, 255);
+            if (on) {
+                b_fill = is_sel ? OV_RGBA(78, 138, 48, 238) : OV_RGBA(60, 108, 38, 226);
+                b_rim = is_sel ? OV_RGBA(198, 244, 122, 255) : OV_RGBA(158, 214, 92, 235);
+                col_val = OV_RGBA(248, 254, 228, 255);
+            } else {
+                b_fill = OV_RGBA(44, 29, 17, 218);
+                b_rim = is_sel ? OV_RGBA(186, 148, 86, 230) : OV_RGBA(130, 98, 56, 185);
+                col_val = OV_RGBA(202, 186, 156, 232);
+            }
+        } else if (i == QM_DOCKED_RES) {
+            int idx = docked_res < 0 || docked_res > 2 ? 2 : docked_res;
+            snprintf(val, sizeof val, "< %s >", g_docked_names[idx]);
         } else if (i == QM_CAM_SPEED) {
             snprintf(val, sizeof val, "< %.0f >", cam_speed);
         } else if (i == QM_MOVE_SPEED) {
             snprintf(val, sizeof val, "< %.0f >", move_speed);
-        } else {
+        } else if (i == QM_DEADZONE) {
             snprintf(val, sizeof val, "< %.0f%% >", dead * 100.0f);
+        } else {
+            if (rumble_pct <= 0) {
+                snprintf(val, sizeof val, "< %s >", rus ? "Выкл" : "Off");
+                b_fill = OV_RGBA(44, 29, 17, 218);
+                b_rim = is_sel ? OV_RGBA(186, 148, 86, 230) : OV_RGBA(130, 98, 56, 185);
+                col_val = OV_RGBA(202, 186, 156, 232);
+            } else {
+                snprintf(val, sizeof val, "< %d%% >", rumble_pct);
+                b_fill = is_sel ? OV_RGBA(78, 134, 46, 238) : OV_RGBA(58, 102, 36, 224);
+                b_rim = is_sel ? OV_RGBA(198, 244, 122, 255) : OV_RGBA(158, 214, 92, 230);
+                col_val = OV_RGBA(248, 254, 228, 255);
+            }
         }
-        float vw = ov_text_width(text_h, val);
-        ov_text(cx + cw - pad_x - vw, ry + (row_h - text_h) * 0.5f, text_h, col_val, val);
+        float vw = ov_text_width(val_h, val);
+        float bw = vw + 22.0f * sc;
+        float min_bw = is_bool ? min_bool_w : min_num_w;
+        if (bw < min_bw)
+            bw = min_bw;
+        float bx = cx + cw - pad_x - bw;
+        ov_pill_badge(bx, rcy - pill_h * 0.5f, bw, pill_h, b_fill, b_rim, 1.0f);
+        ov_text_storybook_centered(bx + bw * 0.5f, rcy, val_h, col_val, 1.0f, val);
     }
 
-    float fy = y0 + QM_COUNT * row_h;
-    ov_rect(cx + pad_x, fy + 2.0f, cw - 2.0f * pad_x, 1.0f, OV_RGBA(255, 255, 255, 45));
-    float fcy = fy + ftr_h * 0.55f, fx = cx + pad_x;
-    float fth = text_h * 0.80f, fgap = icon_h * 0.30f, fitem = icon_h * 0.90f;
+    // 4. Подвал с тёплыми пергаментными значками кнопок Switch
+    float fy = y0 + QM_COUNT * row_h + 2.0f * sc;
+    ov_rect(cx + pad_x, fy, cw - 2.0f * pad_x, 1.2f, OV_RGBA(190, 146, 68, 145));
+    ov_rect(cx + pad_x, fy + 1.2f, cw - 2.0f * pad_x, 1.0f, OV_RGBA(22, 12, 4, 175));
+    float fcy = fy + ftr_h * 0.54f;
+    float fth = text_h * 0.80f, fgap = icon_h * 0.34f, fitem = icon_h * 1.05f;
     const char *h_dpad = rus ? "Изменить" : "Adjust";
     const char *h_a = rus ? "Перекл." : "Toggle";
     const char *h_b = rus ? "Закрыть" : "Close";
@@ -1138,14 +1410,17 @@ static void qm_draw(int w, int h)
         fth *= k;
         fgap *= k;
         fitem *= k;
+        fw = cw - 2.0f * pad_x;
     }
-    u32 col_ftr = OV_RGBA(210, 215, 225, 255);
+    float fx = mid_x - fw * 0.5f;
+    float fty = ov_text_vcenter_y(fcy, fth);
+    u32 col_ftr = OV_RGBA(238, 224, 194, 245);
     fx += ov_icon(fx, fcy - icon_h * 0.5f, icon_h, OV_DPAD) + fgap;
-    fx += ov_text(fx, fcy - fth * 0.54f, fth, col_ftr, h_dpad) + fitem;
+    fx += ov_text_storybook(fx, fty, fth, col_ftr, 1.0f, h_dpad) + fitem;
     fx += ov_icon(fx, fcy - icon_h * 0.5f, icon_h, OV_A) + fgap;
-    fx += ov_text(fx, fcy - fth * 0.54f, fth, col_ftr, h_a) + fitem;
+    fx += ov_text_storybook(fx, fty, fth, col_ftr, 1.0f, h_a) + fitem;
     fx += ov_icon(fx, fcy - icon_h * 0.5f, icon_h, OV_B) + fgap;
-    ov_text(fx, fcy - fth * 0.54f, fth, col_ftr, h_b);
+    ov_text_storybook(fx, fty, fth, col_ftr, 1.0f, h_b);
 }
 
 // стик с круглой мёртвой зоной: (x, y) -> длина 0..1 с тем же направлением; curve — квадратичный отклик
@@ -1224,6 +1499,43 @@ static void scripted_keys(void)
     }
     p += n;
     p = *p == ',' ? p + 1 : NULL;
+}
+
+// Дискретное 4-стороннее направление левого стика для меню и Quick Menu (порог 0.50, гистерезис 0.30)
+static int lstick_discrete_dir(float ax, float ay, int prev)
+{
+    float axa = fabsf(ax), aya = fabsf(ay);
+    float mag = axa > aya ? axa : aya;
+    float thr = prev >= 0 ? 0.30f : 0.50f;
+    if (mag < thr)
+        return -1;
+    if (aya >= axa)
+        return ay < 0.0f ? 0 : 1;  // вверх / вниз
+    return ax < 0.0f ? 2 : 3;      // влево / вправо
+}
+
+// Консольная кривая правого стика камеры: 0.25*k + 0.75*k^2 + плавный turn-boost 1.0 -> 1.35 на краю (m > 0.92)
+static void camera_stick(float x, float y, float dt, float *ox, float *oy)
+{
+    float m = sqrtf(x * x + y * y);
+    if (m <= g_dead) {
+        g_cam_boost_t = 0.0f;
+        *ox = *oy = 0.0f;
+        return;
+    }
+    float k = (m - g_dead) / (1.0f - g_dead);
+    k = k > 1.0f ? 1.0f : k;
+    float resp = 0.25f * k + 0.75f * k * k;
+    if (m > 0.92f) {
+        g_cam_boost_t += dt;
+        if (g_cam_boost_t > 0.25f)
+            g_cam_boost_t = 0.25f;
+    } else {
+        g_cam_boost_t = 0.0f;
+    }
+    float boost = 1.0f + 0.35f * (g_cam_boost_t / 0.25f);
+    *ox = x / m * resp * boost;
+    *oy = y / m * resp * boost;
 }
 
 // ---------------------------------------------------------------- сенсорный экран (host/boot/touch.h)
@@ -1316,7 +1628,6 @@ static void diag_tick(void)
                     (double)g_pads[i].axis[1]);
 }
 
-
 static void touch_tick(void)
 {
     u32 buttons;
@@ -1372,10 +1683,23 @@ static float axis_of(int a)
 
 void input_tick(void)
 {
+    if (g_wheel_key) {
+        key(g_wheel_key, 0);
+        g_wheel_key = 0;
+    }
     scripted_keys();
     touch_tick();
     diag_tick();
-    rumble_tick();
+    rumble_mix_tick(rt_ticks_ns());
+#ifdef __SWITCH__
+    // Авто-пауза при отсоединении всех контроллеров (в доке) [проверить на Switch]
+    {
+        u32 st = hidGetNpadStyleSet(HidNpadIdType_Handheld) | hidGetNpadStyleSet(HidNpadIdType_No1);
+        if (g_nx_prev_pad_mask != 0 && st == 0)
+            on_pad_disconnected_autopause();
+        g_nx_prev_pad_mask = st;
+    }
+#endif
     static u64 last;
     static float fx, fy;  // дробные остатки смещения мыши
     u64 now = SDL_GetPerformanceCounter();
@@ -1386,10 +1710,17 @@ void input_tick(void)
     click_tick();
     int menu = game_menu_open(NULL);
     g_touch_menu = menu;
+    int in_cinematic = bink_is_playing() || game_rumble_in_cutscene();
     if (menu != g_menu) {
         release_all();
         g_menu = menu;
         g_nav_dir = -1;
+        g_lstick_dir = -1;
+        g_walk_state = 0;
+        g_cam_boost_t = 0.0f;
+        g_wheel_hold = g_wheel_suppress = 0;
+        wheel_hide();
+        potion_slowmo_reset_hard();
         if (!menu)
             g_joy_frozen = 0;
     }
@@ -1399,19 +1730,66 @@ void input_tick(void)
         if (on != g_trig[i])
             pad_button(PB_ZL + i, g_trig[i] = on);
     }
+    float raw_lx = axis_of(SDL_CONTROLLER_AXIS_LEFTX), raw_ly = axis_of(SDL_CONTROLLER_AXIS_LEFTY);
+    float raw_rx = axis_of(SDL_CONTROLLER_AXIS_RIGHTX), raw_ry = axis_of(SDL_CONTROLLER_AXIS_RIGHTY);
     if (qm_is_open()) {
+        potion_slowmo_reset_hard();
         static const float zero[6];
         dinput8_joy(zero, g_menu ? (g_joy_frozen & 0xFFF) : 0, -1);
         if (g_qm_dir >= 0 && (s32)(SDL_GetTicks() - g_qm_next) >= 0) {
             g_qm_next = SDL_GetTicks() + 120;
             qm_adjust(g_qm_dir);
         }
+        int ldir = lstick_discrete_dir(raw_lx, raw_ly, g_lstick_dir);
+        if (ldir != g_lstick_dir) {
+            g_lstick_dir = ldir;
+            if (ldir >= 0) {
+                g_lstick_next = SDL_GetTicks() + 350;
+                qm_adjust(ldir);
+            }
+        } else if (ldir >= 0 && (s32)(SDL_GetTicks() - g_lstick_next) >= 0) {
+            g_lstick_next = SDL_GetTicks() + 120;
+            qm_adjust(ldir);
+        }
         return;
     }
     float lx, ly, rx, ry;
-    stick(axis_of(SDL_CONTROLLER_AXIS_LEFTX), axis_of(SDL_CONTROLLER_AXIS_LEFTY), 0, &lx, &ly);
-    stick(axis_of(SDL_CONTROLLER_AXIS_RIGHTX), axis_of(SDL_CONTROLLER_AXIS_RIGHTY), 1, &rx, &ry);
+    stick(raw_lx, raw_ly, 0, &lx, &ly);
     if (!g_menu) {
+        // Колесо зелий на удержание ZL: показ через 120 мс или при отклонении правого стика > 0.35 (не в катсценах)
+        float raw_rm = sqrtf(raw_rx * raw_rx + raw_ry * raw_ry);
+        if (!in_cinematic && g_wheel_hold && !g_wheel_suppress && game_potion_enabled()) {
+            if (!g_wheel_visible && (SDL_GetTicks() - g_wheel_press_ms >= 120u || raw_rm > 0.35f))
+                g_wheel_visible = 1;
+            if (g_wheel_visible)
+                game_potion_set_wheel(1, raw_rx, raw_ry);
+        } else {
+            if (in_cinematic)
+                g_wheel_hold = g_wheel_suppress = 0;
+            wheel_hide();
+        }
+        potion_slowmo_sync(in_cinematic);
+        if (g_wheel_visible) {
+            rx = ry = 0.0f;
+            g_cam_boost_t = 0.0f;
+        } else {
+            camera_stick(raw_rx, raw_ry, dt, &rx, &ry);
+        }
+        // Аналоговая ходьба/бег через свободный бит Joy7 (Walking = Button bRun):
+        // гистерезис 0.48/0.58 и строгий 0 в центре (критично для стелс-приседа Кота PIB)
+        float lm = sqrtf(lx * lx + ly * ly);
+        if (g_analog_walk && g_layer_btn == PB_ZL && g_map[0][PB_ZL] == 0) {
+            if (lm <= 0.0f)
+                g_walk_state = 0;
+            else if (g_walk_state) {
+                if (lm > 0.58f)
+                    g_walk_state = 0;
+            } else if (lm < 0.48f) {
+                g_walk_state = 1;
+            }
+        } else {
+            g_walk_state = 0;
+        }
         // джойстик: lX lY — левый стик, lRy lRz (JoyU, JoyV) — правый; крестовина — POV
         static const int pov_of[16] = {-1, 0, 18000, -1, 27000, 31500, 22500, 27000,
                                        9000, 4500, 13500, 9000, -1, 0, 18000, -1};
@@ -1431,10 +1809,13 @@ void input_tick(void)
             if (dx || dy)
                 dinput8_mouse_move(dx, dy, 0);
         }
-        dinput8_joy(ax, (g_joy_buttons | g_joy_latch) & 0xFFF, pov_of[g_joy_buttons >> 16 & 15]);
+        u32 joy_btns = ((g_joy_buttons | g_joy_latch) & 0xFFFu) | (g_walk_state ? (1u << 6) : 0u);
+        dinput8_joy(ax, joy_btns, pov_of[g_joy_buttons >> 16 & 15]);
         g_joy_latch = 0;
         return;
     }
+    potion_slowmo_reset_hard();
+    stick(raw_rx, raw_ry, 1, &rx, &ry);
     static const float zero[6];
     dinput8_joy(zero, g_joy_frozen & 0xFFF, -1);
     float gx, gy;
@@ -1444,18 +1825,31 @@ void input_tick(void)
         g_nav_next = SDL_GetTicks() + 120;
         nav(g_nav_dir, 1);
     }
-    // меню: оба стика -> курсор (смещения мыши DirectInput); курсор виден, когда им водят
-    float cx = fabsf(lx) > fabsf(rx) ? lx : rx, cy = fabsf(ly) > fabsf(ry) ? ly : ry;
-    if (cx == 0.0f && cy == 0.0f)
+    // меню: левый стик -> дискретная навигация по фокусу (как крестовина, включая ползунки/списки)
+    int ldir = lstick_discrete_dir(raw_lx, raw_ly, g_lstick_dir);
+    if (ldir != g_lstick_dir) {
+        if (g_lstick_dir >= 0)
+            nav(g_lstick_dir, 0);
+        g_lstick_dir = ldir;
+        if (ldir >= 0) {
+            g_lstick_next = SDL_GetTicks() + 400;
+            nav(ldir, 1);
+        }
+    } else if (ldir >= 0 && (s32)(SDL_GetTicks() - g_lstick_next) >= 0) {
+        g_lstick_next = SDL_GetTicks() + 120;
+        nav(ldir, 1);
+    }
+    // меню: правый стик -> свободный курсор мыши (показывается, только когда им водят)
+    if (rx == 0.0f && ry == 0.0f)
         return;
     game_menu_cursor(1);
-    fx += cx * 1200.0f * dt;
-    fy += cy * 1200.0f * dt;
+    fx += rx * 1200.0f * dt;
+    fy += ry * 1200.0f * dt;
     int dx = (int)fx, dy = (int)fy;
     fx -= (float)dx;
     fy -= (float)dy;
-    g_cu += cx * 0.7f * dt;
-    g_cv += cy * 0.9f * dt;
+    g_cu += rx * 0.7f * dt;
+    g_cv += ry * 0.9f * dt;
     g_cu = g_cu < 0.0f ? 0.0f : g_cu > 1.0f ? 1.0f : g_cu;
     g_cv = g_cv < 0.0f ? 0.0f : g_cv > 1.0f ? 1.0f : g_cv;
     if (dx || dy)
@@ -1561,14 +1955,17 @@ void input_event(const void *p)
     case SDL_CONTROLLERDEVICEADDED: {
         SDL_GameController *gc = SDL_GameControllerOpen(e->cdevice.which);
         SDL_JoystickID id = gc ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc)) : -1;
+        pthread_mutex_lock(&g_pad_lock);
         int slot = id >= 0 ? pad_slot(id, 1) : -1;
         if (slot >= 0 && !g_pads[slot].gc)
             g_pads[slot].gc = gc;
         else if (gc && slot >= 0)
             SDL_GameControllerClose(gc);  // уже открыт (SDL считает ссылки): лишнюю ссылку — обратно
+        pthread_mutex_unlock(&g_pad_lock);
         char *map = gc ? SDL_GameControllerMapping(gc) : NULL;
-        fprintf(stderr, "[input] pad added: #%d \"%s\" slot %d mapping %s\n", (int)id,
-                gc ? SDL_GameControllerName(gc) : "?", slot, map ? map : "-");
+        fprintf(stderr, "[input] pad added: #%d \"%s\" slot %d mapping %s, rumble %s\n", (int)id,
+                gc ? SDL_GameControllerName(gc) : "?", slot, map ? map : "-",
+                gc && SDL_GameControllerHasRumble(gc) ? "yes" : "no");
         SDL_free(map);
         break;
     }
@@ -1577,15 +1974,24 @@ void input_event(const void *p)
         fprintf(stderr, "[input] pad removed: #%d slot %d\n", (int)e->cdevice.which, slot);
         if (slot < 0)
             break;
+        pthread_mutex_lock(&g_pad_lock);
         if (g_pads[slot].gc)
             SDL_GameControllerClose(g_pads[slot].gc);
         memset(&g_pads[slot], 0, sizeof g_pads[slot]);
         g_pads[slot].id = -1;
+        int left = 0;
+        for (int i = 0; i < MAX_PADS; i++)
+            left += g_pads[i].gc != NULL;
+        pthread_mutex_unlock(&g_pad_lock);
         for (int b = 0; b < PB_N; b++)
             if (g_held[b])
                 pad_button(b, 0);
         g_trig[0] = g_trig[1] = 0;
         g_touch_applied = 0;  // кнопки, которые держит палец, нажмутся заново в touch_tick
+#ifndef __SWITCH__
+        if (!left)  // последний геймпад отключили посреди игры — пауза
+            on_pad_disconnected_autopause();
+#endif
         break;
     }
     case SDL_CONTROLLERBUTTONDOWN:

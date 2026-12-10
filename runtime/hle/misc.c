@@ -2,10 +2,12 @@
 // устройства нет). binkw32 — bink.c.
 #include <stdlib.h>
 
+#include "runtime/game/rumble.h"
 #include "runtime/hle/hle.h"
 
-// Хук хоста для вибрации геймпада (регистрируется в host/boot/input.c; в тестах без хоста остаётся NULL).
+// Хуки хоста для вибрации геймпада (регистрируются в host/boot/input.c; в тестах без хоста остаются NULL).
 void (*hle_rumble_hook)(u16 low, u16 high, u32 ms);
+void (*hle_rumble_ev_hook)(const snx_rumble_ev *ev);
 
 // ================================================================ comctl32, comdlg32
 void hle_comctl32_ord17(CPU *c) { HLE_ENTER("InitCommonControls", 0); RET(0, 0); }

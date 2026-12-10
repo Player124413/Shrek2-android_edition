@@ -14,12 +14,18 @@ void (*const ovr_orig_ovr_core_vec_normalize)(CPU *c) __attribute__((weak)) = NU
 
 void (*const ovr_orig_ovr_crt_qsort)(CPU *c) __attribute__((weak)) = NULL;
 
+void (*const ovr_orig_ovr_engine_camera_matrices)(CPU *c) __attribute__((weak)) = NULL;
+void (*const ovr_orig_ovr_engine_save_game)(CPU *c) __attribute__((weak)) = NULL;
+void (*const ovr_orig_ovr_engine_flush)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_box_check)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_sphere_check)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_skin_verts)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_sprite_fill_vb)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_shadow_get)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_engine_shadow_draw_tile)(CPU *c) __attribute__((weak)) = NULL;
+void (*const ovr_orig_ovr_engine_master_post_render)(CPU *c) __attribute__((weak)) = NULL;
+void (*const ovr_orig_ovr_engine_canvas_draw_tile)(CPU *c) __attribute__((weak)) = NULL;
+void (*const ovr_orig_ovr_engine_canvas_wrapped_print)(CPU *c) __attribute__((weak)) = NULL;
 
 void (*const ovr_orig_ovr_d3ddrv_ehvec_ctor)(CPU *c) __attribute__((weak)) = NULL;
 void (*const ovr_orig_ovr_d3ddrv_set_mat_pass)(CPU *c) __attribute__((weak)) = NULL;

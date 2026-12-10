@@ -27,7 +27,9 @@
 #endif
 #include "runtime/hle/bink.h"
 #include "runtime/game/menu.h"
+#include "runtime/game/potion.h"
 #include "runtime/game/rumble.h"
+#include "runtime/hle/bink.h"
 #include "runtime/hle/d3d8.h"
 #include "runtime/script_fix.h"
 #include "runtime/hle/d3d8_int.h"
@@ -1797,6 +1799,9 @@ static void x_reset_defaults(void *p)
         identity_r(r->texm[s]);
     memset(r->material, 0, sizeof r->material);
     memset(r->light_on, 0, sizeof r->light_on);
+    r->base_vertex = 0;
+    r->vs = 0;
+    r->ps = 0;
     r->vp[0] = r->vp[1] = 0;
     r->vp[2] = q->bb_w;
     r->vp[3] = q->bb_h;
@@ -2538,7 +2543,7 @@ static _Atomic int g_menu_aspect;
 static void sync_menu_aspect_flag(const d3ddev *d)
 {
     int active = d && d->bb_h && atomic_load_explicit(&g_menu_aspect, memory_order_relaxed) && game_menu_open(NULL) &&
-                 (float)d->bb_w / (float)d->bb_h > 4.0f / 3.0f + 0.01f;
+                 !bink_is_playing() && (float)d->bb_w / (float)d->bb_h > 4.0f / 3.0f + 0.01f;
     __atomic_store_n(&rt_menu_aspect_4x3, active, __ATOMIC_RELAXED);
 }
 
@@ -2554,7 +2559,7 @@ int d3d8_menu_aspect(void) { return atomic_load_explicit(&g_menu_aspect, memory_
 static void present_rect(const d3ddev *d, int w, int h, float *dx, float *dy, float *dw, float *dh)
 {
     float disp_aspect = (float)d->bb_w / (float)d->bb_h;
-    if (atomic_load_explicit(&g_menu_aspect, memory_order_relaxed) && game_menu_open(NULL) &&
+    if (atomic_load_explicit(&g_menu_aspect, memory_order_relaxed) && game_menu_open(NULL) && !bink_is_playing() &&
         disp_aspect > 4.0f / 3.0f + 0.01f)
         disp_aspect = 4.0f / 3.0f;
     float win_aspect = (float)w / (float)h;
@@ -2827,45 +2832,49 @@ static void x_present_pass(void *arg)
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-// счётчик кадров: семисегментные цифры прямоугольниками glClear с ножницами (без шейдеров и текстур)
-static void fill(int x, int y, int w, int h)
+// Сказочно-тавернный шильдик счётчика кадров в левом нижнем углу (внутри единого батча overlay.c)
+static void draw_fps_badge(int fps, int win_w, int win_h)
 {
-    glScissor(x, y, w, h);
-    glClear(GL_COLOR_BUFFER_BIT);
-}
+    if (win_w <= 0 || win_h <= 0)
+        return;
+    float sc = (float)win_h / 720.0f;
+    if (sc < 0.65f)
+        sc = 0.65f;
+    else if (sc > 1.55f)
+        sc = 1.55f;
 
-// число n в левом верхнем углу окна w x h (у GL начало — внизу)
-static void draw_fps(int n, int w, int h)
-{
-    (void)w;
-    static const u8 seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};  // биты: a b c d e f g
-    char s[8];
-    int len = snprintf(s, sizeof s, "%d", n < 0 ? 0 : n > 999 ? 999 : n);
-    int dh = h / 24, dw = dh * 11 / 20, t = dh / 7 > 1 ? dh / 7 : 1, gap = dh / 3, m = h / 60;
-    int x0 = m + gap / 2, top = h - m - gap / 2;
-    glEnable(GL_SCISSOR_TEST);
-    glClearColor(0, 0, 0, 1);
-    fill(m, top - dh - gap / 2, len * (dw + gap) + gap / 2, dh + gap);
-    glClearColor(1.0f, 0.85f, 0.1f, 1);
-    for (int i = 0; i < len; i++) {
-        int x = x0 + i * (dw + gap), b = seg[s[i] - '0'], mid = top - dh / 2 - t / 2;
-        if (b & 0x01) fill(x, top - t, dw, t);                    // a
-        if (b & 0x02) fill(x + dw - t, mid, t, top - mid);        // b
-        if (b & 0x04) fill(x + dw - t, top - dh, t, mid - (top - dh) + t);  // c
-        if (b & 0x08) fill(x, top - dh, dw, t);                   // d
-        if (b & 0x10) fill(x, top - dh, t, mid - (top - dh) + t); // e
-        if (b & 0x20) fill(x, mid, t, top - mid);                 // f
-        if (b & 0x40) fill(x, mid, dw, t);                        // g
-    }
-    glDisable(GL_SCISSOR_TEST);
-}
+    char num[8];
+    if (fps > 0)
+        snprintf(num, sizeof num, "%d", fps > 999 ? 999 : fps);
+    else
+        snprintf(num, sizeof num, "--");
+    const char *unit = "FPS";
 
-typedef struct { int n, w, h; } draw_fps_args;
+    float num_h = 18.0f * sc, unit_h = 12.0f * sc;
+    float dot_r = 4.2f * sc;
+    float pad_x = 13.0f * sc, pad_y = 6.5f * sc, gap1 = 8.0f * sc, gap2 = 5.5f * sc;
+    float nw = ov_text_width(num_h, num);
+    float uw = ov_text_width(unit_h, unit);
+    float bw = pad_x * 2.0f + dot_r * 2.0f + gap1 + nw + gap2 + uw;
+    float bh = num_h + pad_y * 2.0f;
+    // Левый нижний угол: симметрично плашке Saving... справа внизу и не перекрывает полоску здоровья HUD сверху слева
+    float bx = (float)win_w * 0.018f;
+    float by = (float)win_h - (float)win_h * 0.022f - bh;
+    float cy = by + bh * 0.5f;
 
-static void x_draw_fps(void *arg)
-{
-    const draw_fps_args *a = arg;
-    draw_fps(a->n, a->w, a->h);
+    u32 gem_col = fps <= 0   ? OV_RGBA(224, 186, 98, 240)
+                  : fps >= 55 ? OV_RGBA(154, 226, 90, 255)
+                  : fps >= 30 ? OV_RGBA(248, 206, 96, 255)
+                              : OV_RGBA(242, 122, 68, 255);
+
+    ov_wood_panel(bx, by, bw, bh, 8.0f * sc, 0.94f, OV_RGBA(218, 174, 84, 240), 0);
+    float dx = bx + pad_x + dot_r;
+    ov_diamond(dx, cy, dot_r + 1.3f * sc, OV_RGBA(82, 52, 18, 240));
+    ov_diamond(dx, cy, dot_r, gem_col);
+
+    float tx = dx + dot_r + gap1;
+    tx += ov_text_storybook(tx, ov_text_vcenter_y(cy, num_h), num_h, OV_RGBA(254, 242, 206, 255), 0.98f, num) + gap2;
+    ov_text_storybook(tx, ov_text_vcenter_y(cy + 1.5f * sc, unit_h), unit_h, OV_RGBA(224, 192, 122, 240), 0.96f, unit);
 }
 
 static void x_post_present(void *arg)
@@ -2992,8 +3001,10 @@ static void movie_overlay(d3ddev *d)
 
 void d3d8_present(d3ddev *d)
 {
+    ovr_hud_frame_reset();              // сброс _Thread_local контекста HUD/GUI на случай C++ EH/longjmp
     game_menu_frame(d->bb_w, d->bb_h);  // состояние меню игры — для ввода хоста и 4:3-режима
-    game_rumble_frame();                // вибрация по урону игрока
+    game_rumble_frame();                // вибрация по событиям игры (O(1))
+    game_potion_frame();                // инвентарь колеса зелий (0 мс при закрытом колесе)
     sync_menu_aspect_flag(d);
     script_fix_scan(1);                 // запасной поиск неисправленного байткода (runtime/script_fix.c)
     movie_overlay(d);
@@ -3021,14 +3032,7 @@ void d3d8_present(d3ddev *d)
         d->gamma_dirty = 0;
     }
     cs_async(x_present_pass, &pa, sizeof pa);
-    // Слой интерфейса порта (значки Switch, легенда меню, Quick Menu) — прямо в окно поверх пост-прохода:
-    // квадратные пиксели 1:1 даже в режиме 4:3 и без искажения гаммой игры
-    if (w > 0 && h > 0) {
-        ov_begin();
-        game_menu_draw_overlay(w, h, fdx, fdy, fdw, fdh);
-        ov_flush(0, w, h);
-    }
-    // счётчик на экране: кадров за последние полсекунды
+    // счётчик кадров: число кадров за последние полсекунды (по реальному времени, даже в slow-mo)
     static u64 ov_t0;
     static int ov_frame0, ov_fps;
     u64 ov_now = rt_ticks_ns();
@@ -3038,9 +3042,19 @@ void d3d8_present(d3ddev *d)
         ov_t0 = ov_now;
         ov_frame0 = d->frame;
     }
-    if (g_fps_overlay) {
-        draw_fps_args fa = {ov_fps, w, h};
-        cs_cmd_push(x_draw_fps, &fa, sizeof fa);
+    // Слой интерфейса порта (значки Switch, легенда меню, колесо зелий, подсказка пропуска, плашка сохранения,
+    // FPS-шильдик, Quick Menu) — прямо в окно поверх пост-прохода: квадратные пиксели 1:1 без искажения гаммой игры
+    if (w > 0 && h > 0) {
+        int rus = game_menu_is_rus();
+        int skip_active = !game_menu_open(NULL) && (bink_is_playing() || game_rumble_in_cutscene());
+        ov_begin();
+        game_menu_draw_overlay(w, h, fdx, fdy, fdw, fdh);
+        game_potion_draw_overlay(w, h);
+        ov_draw_skip_hint(w, h, skip_active, rus);
+        ov_draw_save_badge(w, h, rus);
+        if (g_fps_overlay)
+            draw_fps_badge(ov_fps, w, h);
+        ov_flush(0, w, h);
     }
     maybe_shot(d, w, h);
     hitch_check(d);

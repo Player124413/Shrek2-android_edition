@@ -59,8 +59,13 @@ static int uo_valid(u32 v)
     return uo_at(rd32(g_mem, v + 4)) == v;
 }
 
-// Раскладка полей этой сборки (разведка SNX_UO_DUMP): UField — SuperField +0x2C, Next +0x30; UStruct — Children
-// +0x40; UProperty — ArrayDim +0x38, ElementSize +0x3C, Offset +0x4C; UBoolProperty — BitMask +0x70.
+// Раскладка полей этой сборки (разведка SNX_UO_DUMP и дизассемблирование Core.dll):
+// UObject — StateFrame +0x0C (Core.dll!0x10109fe0 UObject::GetStateFrame);
+// FStateFrame — StateNode +0x1C (Core.dll!0x10132860 UObject::execGetStateName);
+// UField — SuperField +0x2C, Next +0x30; UStruct — Children +0x40;
+// UProperty — ArrayDim +0x38, ElementSize +0x3C, Offset +0x4C; UBoolProperty — BitMask +0x70.
+#define UO_STATE_FRAME 0x0Cu
+#define USF_STATE_NODE 0x1Cu
 #define UF_SUPER 0x2Cu
 #define UF_NEXT 0x30u
 #define US_CHILDREN 0x40u
@@ -93,6 +98,44 @@ static s32 fname(const char *name)
         }
     }
     return -1;
+}
+
+s32 uo_find_fname(const char *name)
+{
+    if (!name || !*name || !g_names)
+        return -1;
+    return fname(name);
+}
+
+static int ptr_plausible(u32 a) { return a >= 0x10000u && a < 0x3FFFFF00u && !(a & 3u); }
+
+// Текущий StateNode->Name (Core.dll!0x10109fe0 GetStateFrame, 0x10132860 execGetStateName): 3 чтения rd32
+s32 uo_state_fname(u32 obj)
+{
+    if (!ptr_plausible(obj))
+        return -1;
+    u32 sf = rd32(g_mem, obj + UO_STATE_FRAME);
+    if (!ptr_plausible(sf))
+        return -1;
+    u32 node = rd32(g_mem, sf + USF_STATE_NODE);
+    if (!ptr_plausible(node))
+        return -1;
+    return (s32)rd32(g_mem, node + UO_NAME);
+}
+
+// Цепочка состояний StateNode->SuperField (Core.dll!0x101327a0 UObject::execIsInState)
+int uo_is_in_state_fname(u32 obj, s32 state_fname)
+{
+    if (state_fname < 0 || !ptr_plausible(obj))
+        return 0;
+    u32 sf = rd32(g_mem, obj + UO_STATE_FRAME);
+    if (!ptr_plausible(sf))
+        return 0;
+    for (u32 node = rd32(g_mem, sf + USF_STATE_NODE), k = 0; ptr_plausible(node) && k < 16;
+         node = rd32(g_mem, node + UF_SUPER), k++)
+        if (rd32(g_mem, node + UO_NAME) == (u32)state_fname)
+            return 1;
+    return 0;
 }
 
 u32 uo_find_class(const char *name)

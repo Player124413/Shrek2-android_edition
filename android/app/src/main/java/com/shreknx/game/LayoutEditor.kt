@@ -172,8 +172,7 @@ class LayoutEditor(private val ctx: Context, private val settings: Settings, pri
         .apply { rightMargin = Ui.dp(ctx, 8f) }
 
     private fun nameOf(c: Control): String = when {
-        c.kind == Kind.STICK -> if (c.rightStick) L.t("Правый стик (камера)", "Right stick (camera)") else L.t("Левый стик (ходьба)", "Left stick (move)")
-        c.kind == Kind.DPAD -> L.t("Крестовина", "D-pad")
+        c.kind == Kind.STICK -> L.t("Стик (ходьба)", "Stick (move)")
         c.label.isNotEmpty() -> L.t("Кнопка «${c.label}»", "Button “${c.label}”")
         else -> c.id
     }
@@ -198,7 +197,7 @@ class LayoutEditor(private val ctx: Context, private val settings: Settings, pri
             field.invalidate()
         })
         if (c.kind == Kind.STICK)
-            props.addView(Ui.switchRow(ctx, L.t("Плавающий", "Floating"), L.t("Появляется там, где коснулся пальцем (в своей половине экрана)", "Appears where you touch (in its half of the screen)"),
+            props.addView(Ui.switchRow(ctx, L.t("Плавающий", "Floating"), L.t("Появляется там, где коснулся пальцем (в левой части экрана)", "Appears where you touch (on the left of the screen)"),
                 c.floating) { c.floating = it; field.invalidate() })
         if (c.kind == Kind.BUTTON)
             props.addView(Ui.switchRow(ctx, L.t("Залипание", "Toggle"), L.t("Нажал — держится до следующего нажатия (бег, блок)", "Tap to hold until the next tap (run, block)"),

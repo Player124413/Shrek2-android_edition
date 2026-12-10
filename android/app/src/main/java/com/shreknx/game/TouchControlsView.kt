@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -17,7 +16,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 // Экранное управление поверх игры (и редактор раскладки). Один полноэкранный View разбирает все пальцы сам:
-// элементы (кнопки, стики, крестовина) -> виртуальный геймпад (SnxNative.pad), палец на свободном месте — камера
+// элементы (кнопки, стик) -> виртуальный геймпад (SnxNative.pad), палец на свободном месте — камера
 // (SnxNative.look). Кнопки «скользят»: палец, переехавший с кнопки на соседнюю, отпускает первую и жмёт вторую.
 // В меню игры (SnxNative.state) элементы прячутся, а касания проходят к SDL под этим View — там их разбирает меню.
 // Рисуется только при изменениях (без постоянной перерисовки — не тратит GPU и батарею).
@@ -25,10 +24,8 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     var controls: MutableList<Control> = TouchLayout.load(ctx)
         set(v) { field = v; releaseAll(); invalidate() }
 
-    // игра: состояние меню и подключённый геймпад
+    // игра: открыто меню
     var hiddenByMenu = false
-        set(v) { if (field != v) { field = v; releaseAll(); invalidate() } }
-    var hiddenByGamepad = false
         set(v) { if (field != v) { field = v; releaseAll(); invalidate() } }
     var onGear: (() -> Unit)? = null
     var onSelect: ((Control?) -> Unit)? = null  // редактор: выбранный элемент
@@ -57,7 +54,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         // значки зелий из файлов игры (SH_Hud.utx) — в фоне; без них на кнопке прежняя колба
         PotionIcons.load(settings.gameDir) { post { invalidate() } }
     }
-    private val path = Path()
     private val rect = RectF()
 
     // ---------------------------------------------------------------- состояние пальцев (игра)
@@ -70,11 +66,9 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     private class StickState(var pointer: Int = -1, var cx: Float = 0f, var cy: Float = 0f, var vx: Float = 0f, var vy: Float = 0f)
     private val sticks = HashMap<String, StickState>()
     private val latched = HashSet<String>()      // залипшие кнопки (toggle)
-    private var dpadMask = 0                      // крестовина: биты DPAD_*
 
     private var sentButtons = -1
     private var sentAxes = FloatArray(4) { Float.NaN }
-    private val heldVk = HashSet<Int>()
 
     private fun w() = width.toFloat()
     private fun h() = height.toFloat()
@@ -85,7 +79,7 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     private fun gearX() = 30f * density
     private fun gearY() = 30f * density
 
-    private fun active(): Boolean = editMode || (!hiddenByMenu && !hiddenByGamepad && settings.touchEnabled)
+    private fun active(): Boolean = editMode || (!hiddenByMenu && settings.touchEnabled)
 
     // ---------------------------------------------------------------- рисование
     override fun onDraw(canvas: Canvas) {
@@ -98,7 +92,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
                 when (c.kind) {
                     Kind.BUTTON -> drawButton(canvas, c, a)
                     Kind.STICK -> drawStick(canvas, c, a)
-                    Kind.DPAD -> drawDpad(canvas, c, a)
                 }
                 if (editMode && c === selected) {
                     ring.color = 0xFFFFD54F.toInt()
@@ -217,32 +210,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         ShrekIcons.drawStick(canvas, bx, by, r, kx, ky, activeNow, a)
     }
 
-    private fun drawDpad(canvas: Canvas, c: Control, a: Float) {
-        val x = cx(c); val y = cy(c); val r = radius(c); val t = r * 0.36f
-        val dirs = intArrayOf(SnxNative.DPAD_UP, SnxNative.DPAD_RIGHT, SnxNative.DPAD_DOWN, SnxNative.DPAD_LEFT)
-        for ((i, bit) in dirs.withIndex()) {
-            canvas.save()
-            canvas.rotate(90f * i, x, y)
-            rect.set(x - t, y - r, x + t, y - t * 0.6f)
-            val on = dpadMask and (1 shl bit) != 0
-            fill.color = if (on) 0x8DC63F else 0x16210A
-            fill.alpha = alpha(if (on) a * 0.9f else a * 0.55f)
-            canvas.drawRoundRect(rect, t * 0.4f, t * 0.4f, fill)
-            ring.color = 0x8DC63F
-            ring.alpha = alpha(a)
-            canvas.drawRoundRect(rect, t * 0.4f, t * 0.4f, ring)
-            path.reset()
-            path.moveTo(x, y - r * 0.86f)
-            path.lineTo(x - t * 0.45f, y - r * 0.62f)
-            path.lineTo(x + t * 0.45f, y - r * 0.62f)
-            path.close()
-            fill.color = if (on) 0x1B2A0B else 0xF2EBC9
-            fill.alpha = alpha(a)
-            canvas.drawPath(path, fill)
-            canvas.restore()
-        }
-    }
-
     private fun drawGear(canvas: Canvas) {
         // кнопка редактора/настроек управления: всегда видна (бледно), даже в меню игры
         val x = gearX(); val y = gearY(); val r = gearRadius()
@@ -306,7 +273,7 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     private fun floatingStickAt(x: Float): Control? {
         val left = x < w() * 0.42f
         return controls.firstOrNull {
-            it.visible && it.kind == Kind.STICK && it.floating && it.rightStick != left &&
+            left && it.visible && it.kind == Kind.STICK && it.floating &&
                 (sticks[it.id]?.pointer ?: -1) < 0
         }
     }
@@ -333,7 +300,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
             if (c.kind == Kind.BUTTON && c.id != POTION_ID) markCombo()
             when (c.kind) {
                 Kind.STICK -> startStick(c, id, cx(c), cy(c), x, y)
-                Kind.DPAD -> { markCombo(); updateDpad(c, x, y) }
                 Kind.BUTTON -> {
                     if (c.toggle) { if (!latched.remove(c.id)) latched.add(c.id) }
                     buzz()
@@ -361,7 +327,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
                 val c = f.ctl!!
                 when (c.kind) {
                     Kind.STICK -> moveStick(c, x, y)
-                    Kind.DPAD -> updateDpad(c, x, y)
                     Kind.BUTTON -> if (!c.toggle) {
                         // скольжение на соседнюю кнопку
                         val n = hit(x, y, BUTTONS)
@@ -389,7 +354,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         if (f.bind == Bind.CONTROL && c != null && c.id == POTION_ID && !c.toggle && !f.combo) drinkSlot()
         if (c != null) {
             if (c.kind == Kind.STICK) sticks[c.id]?.let { if (it.pointer == id) { it.pointer = -1; it.vx = 0f; it.vy = 0f } }
-            if (c.kind == Kind.DPAD && fingers.values.none { it.ctl === c }) dpadMask = 0
         }
         invalidate()
     }
@@ -431,31 +395,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         invalidate()
     }
 
-    private fun updateDpad(c: Control, x: Float, y: Float) {
-        val dx = x - cx(c); val dy = y - cy(c)
-        var mask = 0
-        if (hypot(dx, dy) > radius(c) * 0.2f) {
-            // 8 направлений: сектора по 45°
-            val ang = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble()))  // 0 — вправо, 90 — вниз
-            val sector = (((ang + 360 + 22.5) % 360) / 45).toInt()
-            mask = when (sector) {
-                0 -> 1 shl SnxNative.DPAD_RIGHT
-                1 -> (1 shl SnxNative.DPAD_RIGHT) or (1 shl SnxNative.DPAD_DOWN)
-                2 -> 1 shl SnxNative.DPAD_DOWN
-                3 -> (1 shl SnxNative.DPAD_DOWN) or (1 shl SnxNative.DPAD_LEFT)
-                4 -> 1 shl SnxNative.DPAD_LEFT
-                5 -> (1 shl SnxNative.DPAD_LEFT) or (1 shl SnxNative.DPAD_UP)
-                6 -> 1 shl SnxNative.DPAD_UP
-                else -> (1 shl SnxNative.DPAD_UP) or (1 shl SnxNative.DPAD_RIGHT)
-            }
-        }
-        if (mask != dpadMask) {
-            if (mask != 0 && (mask and dpadMask.inv()) != 0) buzz()
-            dpadMask = mask
-            invalidate()
-        }
-    }
-
     private fun buzz() {
         if (settings.haptics) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
@@ -463,7 +402,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     fun releaseAll() {
         fingers.clear()
         sticks.values.forEach { it.pointer = -1; it.vx = 0f; it.vy = 0f }
-        dpadMask = 0
         slotFlash = 0
         if (!editMode) {
             latched.clear()
@@ -474,10 +412,9 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     // состояние -> игра (только при изменении)
     private fun send() {
         if (editMode) return
-        var buttons = dpadMask
-        val vks = HashSet<Int>()
+        var buttons = 0
         fun press(c: Control) {
-            if (c.button >= 0) buttons = buttons or (1 shl c.button) else if (c.vk != 0) vks.add(c.vk)
+            if (c.button >= 0) buttons = buttons or (1 shl c.button)
         }
         for (f in fingers.values) {
             val c = f.ctl ?: continue
@@ -488,9 +425,8 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
         for (c in controls) {
             if (c.kind != Kind.STICK) continue
             val st = sticks[c.id] ?: continue
-            val o = if (c.rightStick) 2 else 0
-            if (abs(st.vx) > abs(ax[o])) ax[o] = st.vx
-            if (abs(st.vy) > abs(ax[o + 1])) ax[o + 1] = st.vy
+            if (abs(st.vx) > abs(ax[0])) ax[0] = st.vx
+            if (abs(st.vy) > abs(ax[1])) ax[1] = st.vy
         }
         if (buttons != sentButtons || !ax.contentEquals(sentAxes)) {
             try {
@@ -500,12 +436,6 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
             }
             sentButtons = buttons
             sentAxes = ax
-        }
-        for (vk in vks) if (heldVk.add(vk)) SnxNative.key(vk, true)
-        val it = heldVk.iterator()
-        while (it.hasNext()) {
-            val vk = it.next()
-            if (vk !in vks) { SnxNative.key(vk, false); it.remove() }
         }
     }
 
@@ -598,7 +528,7 @@ class TouchControlsView(ctx: Context, private val settings: Settings, val editMo
     private fun snap(v: Float) = Math.round(v * 200f) / 200f
 
     companion object {
-        private val ALL_KINDS = setOf(Kind.BUTTON, Kind.STICK, Kind.DPAD)
+        private val ALL_KINDS = setOf(Kind.BUTTON, Kind.STICK)
         private const val POTION_ID = "zl"
         private val BUTTONS = setOf(Kind.BUTTON)
         private const val SNAP_DEG = 25.0  // стик: ближе к оси — строго по оси

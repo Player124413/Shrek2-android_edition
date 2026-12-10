@@ -108,14 +108,190 @@ void ovr_engine_camera_matrices(CPU *c)
     wrf32(g_mem, node + NODE_FOV, fov);
 }
 
-// Примечание по пропорциям 2D HUD на 16:9:
-// UCanvas::Update (Engine.dll!0x120f95e0) переносит Viewport->SizeX/SizeY в Canvas->ClipX/ClipY (+0x40/+0x44)
-// и SizeX/SizeY (+0x64/+0x68). Скрипты HUD (SHHud, HudItemHealthBar.RenderHud, HudItemCoins в SHGame.u)
-// вычисляют X/ширину отдельно от Canvas.SizeX, а Y/высоту — от Canvas.SizeY, рисуя через общий UCanvas::DrawTile
-// (Engine.dll!0x120f88a0), который также используется меню GUI, шрифтами, затемнениями экрана и экранами загрузки.
-// Подмена координат в UCanvas::DrawTile без контекста виджета нарушит выравнивание текста, клик-области GUI и
-// полноэкранные затемнения, поэтому страницы меню исправляются 4:3-pillarbox в d3d8_present (d3d8_set_menu_aspect),
-// а адаптация внутриигрового HUD требует скоординированного перехвата в recomp/overrides.py + проверки в игре.
+// ---------------------------------------------------------------- честный 16:9 для игрового 2D HUD
+// Скрипты HUD (SHHud / KWHud / SHHudItem в SHGame.u и KWGame.u) масштабируют X по W/1024, а Y по H/768,
+// из-за чего на 16:9 тайлы растягиваются в 4/3 раза по горизонтали. Все DrawTile-варианты UCanvas сходятся в
+// UCanvas::DrawTile (Engine.dll!0x120f88a0, экспорт 0x1200a9ac). Полноэкранные фейды (UCameraOverlay::PostRender,
+// Engine.dll!0x120f4000) идут напрямую в FCanvasUtil::DrawTile и не затрагиваются; GUI-меню проходят через
+// UInteractionMaster::MasterProcessPostRender (Engine.dll!0x1212d190, экспорт 0x1200b5dc) и исключаются флагом
+// g_hud_in_gui; глифы шрифта (UCanvas::WrappedPrint, Engine.dll!0x120fab30, экспорт 0x120020f9) уже рисуются 1:1
+// и получают только горизонтальный сдвиг g_hud_text_dx без сжатия ширины.
+// Раскладка UCanvas (проверена по Engine.dll!0x120f95e0 и 0x120fa1b0): +0x48 CurX (float), +0x64 SizeX (s32),
+// +0x68 SizeY (s32).
+extern void (*const ovr_orig_ovr_engine_master_post_render)(CPU *c);
+extern void (*const ovr_orig_ovr_engine_canvas_draw_tile)(CPU *c);
+extern void (*const ovr_orig_ovr_engine_canvas_wrapped_print)(CPU *c);
+
+static int g_hud_aspect = -1;  // -1 — не задано (по умолчанию 1); читается/пишется атомарно
+
+static int hud_aspect_env_off(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("SNX_HUD_ASPECT");
+        v = (e && e[0] == '0' && e[1] == '\0') ? 1 : 0;
+    }
+    return v;
+}
+
+int d3d8_hud_aspect(void)
+{
+    if (hud_aspect_env_off())
+        return 0;
+    int v = __atomic_load_n(&g_hud_aspect, __ATOMIC_RELAXED);
+    return v < 0 ? 1 : v;
+}
+
+void d3d8_set_hud_aspect(int on) { __atomic_store_n(&g_hud_aspect, on ? 1 : 0, __ATOMIC_RELAXED); }
+
+// _Thread_local контекст отрисовки на потоке гостя (Core 1); сбрасывается в конце каждого кадра в d3d8_present
+// через ovr_hud_frame_reset() на случай исключения C++ EH / longjmp изнутри обёрнутых функций.
+static _Thread_local int g_hud_in_gui;
+static _Thread_local int g_hud_in_text;
+static _Thread_local float g_hud_text_dx;
+// Кеш последнего измерения TextSize (WrappedPrint с Style == 0) по хешу UTF-16 строки: сохраняется между
+// двумя проходами Canvas.DrawShadowText (тень CurX+1 и основной текст CurX), но не применяется к чужим строкам.
+static _Thread_local u64 g_hud_text_hash;
+static _Thread_local s32 g_hud_text_w;
+
+void ovr_hud_frame_reset(void)
+{
+    g_hud_in_gui = 0;
+    g_hud_in_text = 0;
+    g_hud_text_dx = 0.0f;
+    g_hud_text_hash = 0u;
+    g_hud_text_w = 0;
+}
+
+static u64 hud_hash_utf16(const u8 *m, u32 va)
+{
+    if (va < 0x10000u || va + 2u > RT_WINDOW)
+        return 0u;
+    u64 h = 14695981039346656037ull;
+    u32 max_ch = (RT_WINDOW - va) / 2u;
+    if (max_ch > 512u)
+        max_ch = 512u;
+    for (u32 i = 0; i < max_ch; i++) {
+        u16 ch = rd16(m, va + i * 2u);
+        if (!ch)
+            break;
+        h ^= (u64)ch;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1u;
+}
+
+static inline int hud_aspect_active(void)
+{
+    return d3d8_hud_aspect() && g_hud_in_gui == 0 && !__atomic_load_n(&rt_menu_aspect_4x3, __ATOMIC_RELAXED);
+}
+
+static inline int hud_canvas_size(const u8 *m, u32 canvas, float *out_w, float *out_h, float *out_inv_k)
+{
+    if (canvas < 0x10000u || canvas + 0x6cu > RT_WINDOW)
+        return 0;
+    s32 sw = (s32)rd32(m, canvas + 0x64u);
+    s32 sh = (s32)rd32(m, canvas + 0x68u);
+    if (sw <= 0 || sh <= 0)
+        return 0;
+    float w = (float)sw, h = (float)sh, aspect = w / h;
+    if (aspect <= (4.0f / 3.0f) + 0.01f)
+        return 0;
+    *out_w = w;
+    *out_h = h;
+    *out_inv_k = (4.0f / 3.0f) / aspect;
+    return 1;
+}
+
+void ovr_engine_master_post_render(CPU *c)
+{
+    g_hud_in_gui++;
+    if (ovr_orig_ovr_engine_master_post_render)
+        RT_ENTER_GEN(c, ovr_orig_ovr_engine_master_post_render);
+    else
+        c->esp += 8u;  // thiscall, 1 аргумент (UCanvas *): ret 4
+    if (g_hud_in_gui > 0)
+        g_hud_in_gui--;
+}
+
+void ovr_engine_canvas_draw_tile(CPU *c)
+{
+    float w, h, inv_k;
+    if (hud_aspect_active() && hud_canvas_size(g_mem, c->ecx, &w, &h, &inv_k)) {
+        float x = rdf32(g_mem, c->esp + 0x08u);
+        float xl = rdf32(g_mem, c->esp + 0x10u);
+        if (g_hud_in_text > 0) {
+            // Глифы шрифта уже имеют аспект 1:1 — не сжимаем xl, только переносим строку вместе с якорем
+            if (g_hud_text_dx != 0.0f)
+                wrf32(g_mem, c->esp + 0x08u, x + g_hud_text_dx);
+        } else if (!(x <= 1.0f && xl >= w * 0.98f)) {
+            // Не полноэкранный фон (blackimage / DrawBorder): сжимаем ширину и привязываем к краю или центру
+            float u0 = x / w;
+            float uc = (x + 0.5f * xl) / w;
+            float nx;
+            if (fabsf(uc - 0.5f) < 0.03f)
+                nx = 0.5f * w + (x - 0.5f * w) * inv_k;  // CENTER: Loading/Saving, TimesUp, Hourglass
+            else if (u0 < 0.45f)
+                nx = x * inv_k;                           // LEFT: HealthBar, HealthBoss, HealthBossPib
+            else
+                nx = w - (w - x) * inv_k;                 // RIGHT: Potion, PotionTimer, GameTimer, Coins
+            wrf32(g_mem, c->esp + 0x08u, nx);
+            wrf32(g_mem, c->esp + 0x10u, xl * inv_k);
+        }
+    }
+    if (ovr_orig_ovr_engine_canvas_draw_tile)
+        RT_ENTER_GEN(c, ovr_orig_ovr_engine_canvas_draw_tile);
+    else
+        c->esp += 0x4cu;  // thiscall, 0x48 байт аргументов: ret 0x48
+}
+
+void ovr_engine_canvas_wrapped_print(CPU *c)
+{
+    u32 canvas = c->ecx;
+    u32 style = rd32(g_mem, c->esp + 0x04u);
+    u32 xl_ptr = rd32(g_mem, c->esp + 0x08u);
+    u32 center = rd32(g_mem, c->esp + 0x1cu);
+    u32 text_va = rd32(g_mem, c->esp + 0x20u);
+
+    if (style == 0u) {
+        // STY_None: только измерение размеров строки (TextSize / StrLen) — кешируем ширину по хешу текста
+        u64 th = hud_hash_utf16(g_mem, text_va);
+        if (ovr_orig_ovr_engine_canvas_wrapped_print)
+            RT_ENTER_GEN(c, ovr_orig_ovr_engine_canvas_wrapped_print);
+        else
+            c->esp += 0x24u;  // thiscall, 8 аргументов: ret 0x20
+        if (th != 0u && xl_ptr >= 0x10000u && xl_ptr + 4u <= RT_WINDOW) {
+            g_hud_text_hash = th;
+            g_hud_text_w = (s32)rd32(g_mem, xl_ptr);
+        }
+        return;
+    }
+
+    float prev_dx = g_hud_text_dx;
+    float dx = 0.0f;
+    float w, h, inv_k;
+    if (center == 0u && hud_aspect_active() && hud_canvas_size(g_mem, canvas, &w, &h, &inv_k)) {
+        float cur_x = rdf32(g_mem, canvas + 0x48u);
+        u64 th = hud_hash_utf16(g_mem, text_va);
+        float tw = (th != 0u && th == g_hud_text_hash && g_hud_text_w > 0) ? (float)g_hud_text_w : 0.0f;
+        float cx = cur_x + 0.5f * tw;
+        if (fabsf(cx / w - 0.5f) < 0.05f)
+            dx = 0.0f;                             // субтитры и центрированный текст остаются по центру
+        else if (cur_x / w < 0.45f)
+            dx = cx * inv_k - cx;                  // текст у левого края
+        else
+            dx = (w - (w - cx) * inv_k) - cx;      // счётчики монет и зелий у правого края
+    }
+    g_hud_text_dx = dx;
+    g_hud_in_text++;
+    if (ovr_orig_ovr_engine_canvas_wrapped_print)
+        RT_ENTER_GEN(c, ovr_orig_ovr_engine_canvas_wrapped_print);
+    else
+        c->esp += 0x24u;
+    if (g_hud_in_text > 0)
+        g_hud_in_text--;
+    g_hud_text_dx = prev_dx;
+}
 
 // ---------------------------------------------------------------- без сброса рендера после сохранения
 // UGameEngine::Tick после отложенного сохранения (автосохранение, точки сохранения) зовёт SaveGame, затем
@@ -126,6 +302,9 @@ void ovr_engine_camera_matrices(CPU *c)
 // SAVEGAME сброса не зовёт. Каждый Flush — строка в лог (откуда и с каким аргументом), SaveGame — с его временем.
 extern void (*const ovr_orig_ovr_engine_save_game)(CPU *c);
 extern void (*const ovr_orig_ovr_engine_flush)(CPU *c);
+
+// Хук уведомления о завершении сохранения (подключается в host/boot/main.c к индикатору оверлея).
+void (*snx_save_notify_hook)(void);
 
 static u32 g_save_esp, g_save_ret;  // стек и адрес возврата последнего SaveGame (0 — нет)
 
@@ -139,6 +318,8 @@ void ovr_engine_save_game(CPU *c)
     rt_platform_cpu_boost(1);
     RT_ENTER_GEN(c, ovr_orig_ovr_engine_save_game);  // оригинал — код гостя
     rt_platform_cpu_boost(0);
+    if (snx_save_notify_hook)
+        snx_save_notify_hook();
     fprintf(stderr, "[engine] SaveGame(%d): %.0f ms\n", (int)slot, (double)(rt_ticks_ns() - t0) / 1e6);
     g_save_esp = esp;
     g_save_ret = ret;

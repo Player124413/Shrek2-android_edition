@@ -47,7 +47,7 @@ set(boot_extra "")
 if(ANDROID)
   list(APPEND boot_extra android.c)  # JNI: сенсорное управление и состояние игры для лаунчера (android/)
 endif()
-snx_add_app(snx_boot TITLE "${boot_title}" ICON "${boot_icon}" SOURCES main.c input.c prof.c config.c ${boot_extra}
+snx_add_app(snx_boot TITLE "${boot_title}" ICON "${boot_icon}" SOURCES main.c input.c rumble_mix.c prof.c config.c ${boot_extra}
             $<TARGET_OBJECTS:snx_hle>
             LIBS ${boot_libs} $<TARGET_NAME_IF_EXISTS:snx_gen_hle_stubs> snx_runtime snx_sdl2 snx_audio snx_font)
 target_include_directories(snx_boot PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

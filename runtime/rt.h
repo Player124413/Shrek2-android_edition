@@ -50,11 +50,25 @@ void rt_register_function(u32 addr, guest_fn fn);
 void rt_dump_cpu(const CPU *c);
 void rt_dump_trace(int n);
 u64 rt_ticks_ns(void);
-// Паузируемые монотонные часы для гостя (GetTickCount, QueryPerformanceCounter, timeGetTime):
+// Паузируемые монотонные часы для гостя (GetTickCount, QueryPerformanceCounter, timeGetTime, RDTSC):
 // время в фоне/сне вычитается из смещения, а одиночный скачок между соседними чтениями ограничен.
 u64 rt_guest_ticks_ns(void);
 void rt_clock_pause(int on);
 void rt_clock_sync(void);  // поглотить скачок после пробуждения ОС (OnResume) без сдвига часов гостя
+// Плавное тактическое замедление течения гостевого времени (например, при открытом колесе зелий):
+// масштаб ограничен [RT_CLOCK_SCALE_MIN, 1.0f], переход линейный по реальному времени (~90 мс для 1.0 <-> 0.22).
+// Не меняет сериализуемое LevelInfo.TimeDilation и сохраняет строгую монотонность часов гостя.
+#define RT_CLOCK_SCALE_MIN 0.05f
+void rt_clock_set_target_scale(float scale);  // задать целевой масштаб (плавный переход по реальному времени)
+void rt_clock_reset_scale(void);              // мгновенный возврат в 1.0f (пауза/меню/катсцена/потеря фокуса/выход)
+float rt_clock_scale(void);                   // текущий мгновенный масштаб (0.05..1.0f), потокобезопасно
+// Состояние быстрого lock-free пути RT_RDTSC (для inline RT_RDTSC на Switch в runtime/gen_rt.h):
+// при rt_clock_slow_active == 0 часы идут 1.0x без паузы и равны raw - rt_clock_off_fast.
+extern int rt_clock_slow_active;
+extern u64 rt_clock_off_fast;
+extern u64 rt_clock_last_fast;
+// Подмена сырых часов для модульных тестов (в игре всегда NULL).
+extern u64 (*rt_clock_raw_hook)(void);
 // время в открытии, размере и закрытии файлов (runtime/hle/kernel32_file.c; доля в строке [core] SaveConfig)
 extern u64 rt_file_ns;
 // счётчик сборок мусора UObject::CollectGarbage (runtime/overrides_core.c): сброс кешей UClass в menu.c и core

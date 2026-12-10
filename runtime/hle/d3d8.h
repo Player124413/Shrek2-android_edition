@@ -20,6 +20,15 @@ int d3d8_fps_overlay(void);
 // Режим 4:3-pillarbox для страниц меню на широком экране (выключен по умолчанию; согласован с 3D-камерой и вводом)
 void d3d8_set_menu_aspect(int on);
 int d3d8_menu_aspect(void);
+// Честный 16:9 для игрового 2D HUD без растяжения (включён по умолчанию; SNX_HUD_ASPECT=0 отключает принудительно)
+void d3d8_set_hud_aspect(int on);
+int d3d8_hud_aspect(void);
+// Сброс _Thread_local контекста HUD/GUI в конце кадра (вызывается из d3d8_present на Core 1)
+void ovr_hud_frame_reset(void);
+// Текущий размер заднего буфера устройства (0 — устройства нет)
+int d3d8_backbuffer_size(u32 *w, u32 *h);
+// Готовность устройства к живой смене разрешения SETRES (>= 5 кадров, вне записи StateBlock)
+int d3d8_frame_ready_for_setres(unsigned *bb_w, unsigned *bb_h);
 // Заставка загрузки до создания устройства: картинка BGRX w x h, строки снизу вверх с шагом stride
 void d3d8_splash(const u8 *bgrx, int w, int h, u32 stride);
 

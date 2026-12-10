@@ -77,7 +77,7 @@ NRO). Нативный x86-32 код игры переводится в C (`reco
 | `host/hello/`, `platform/` | проверка GL/DXT1; окно SDL, контекст GL и `appletHook` Switch (`window.c`), память Switch (`switch/mem.c`); `gles_shim.{h,c}` — GL 4.1 поверх ES 3.0, `android/` — потоки и ADPF |
 | `host/boot/android.c`, `touch.h` | JNI экранного управления (Kotlin → `input.c`) |
 | `android/` | проект Gradle: лаунчер, редактор раскладки, `GameActivity` (SDLActivity) на Kotlin — `docs/ANDROID.md` |
-| `tests/` | `rt/` (12 тестов CTest), `bink/` (сверка с ffmpeg), `difftest/` (unicorn, нужна игра), `test_recomp.py` (20 тестов), `test_public.py`, `fetch_game_test.sh` |
+| `tests/` | `rt/` (23 теста CTest), `bink/` (сверка с ffmpeg), `difftest/` (unicorn, нужна игра), `test_recomp.py` (24 теста), `test_public.py`, `fetch_game_test.sh` |
 | `tools/` | `build.sh`, `android_deps.sh`, `fetch_game.sh` (архив игры по ссылке → System), `check_public.py`, `test_maps.py`, `switch_upload.py`, `pgo_fetch.py`, `make_rus.sh`, `make_icon.sh`, `cc_partition.sh`, `probe/` (профили, дизассемблер, `crash.py`), `recon/` (PE, MSI, пакеты `.u`) |
 
 ---
@@ -278,7 +278,7 @@ tools/build.sh mac difftest_msvcr70 && UC_IGNORE_REG_BREAK=1 tools/.venv/bin/pyt
 | `SNX_CFG_TEST=<с>[,<n>[,<мс>]]`, `SNX_CFG_CHECK=1` | n подборов монеты бонусного уровня (`bonuscoins`+1 и `SaveConfig` контроллера героя) с паузой (250 мс; 0 — подряд в одном кадре, тогда каждый ждёт запись `User.ini` предыдущего), время — `[core] SaveConfig`; сверка пропусков перечитывания и `GetString` с оригиналом |
 | `SNX_SCRIPT_FIX=0` | без правки байткода `Shrek.PostLoadGame` в памяти (`runtime/script_fix.c`: метка `MainPlayer` герою на бонусных уровнях, запущенных напрямую); итог — строка `[script]` |
 | `SNX_AR_CHECK=1`, `SNX_MATH_CHECK=1`, `SNX_QSORT_CHECK=1`, `SNX_SKIN_CHECK=1`, `SNX_PARTICLE_CHECK=1`, `SNX_D3D_COMMIT_CHECK=1` | сверка быстрых оверрайдов (`FArchiveFileReader::Serialize`, `BoxCheck`/`SphereCheck`/`Core` math, `qsort`, `MeshSkinVerts`, `USpriteEmitter::FillVertexBuffer`, `D3DDrv` `CommitState`/`SetMaterialPass`) с оригиналом |
-| `SNX_GPU_SHADOW_BLUR=0` | отключить 1-проходное GPU-размытие теней-проекторов (откат на 9 `DrawTile`) для A/B сверки |
+| `SNX_GPU_SHADOW_BLUR=0`, `SNX_HUD_ASPECT=0`, `SNX_SETRES_TEST=<с>:<W>x<H>` | отключить 1-проходное GPU-размытие теней / 16:9 HUD для A/B сверки; живой тест `SETRES` |
 | `SNX_FIELD_CHECK=1` | сверить кеш обхода свойств с полным обходом |
 | `SNX_PERF=1`, `SNX_NOVSYNC=1`, `SNX_PROF=<файл>`, `SNX_CALLSTATS=<файл>` | инструкции и такты на кадр; без vsync; профиль; счётчики входов |
 | `SNX_RENDER_THREAD=0`, `SNX_GLTHREAD=1`, `SNX_FILE_CACHE_MB` | без потока рендера; glthread Mesa; бюджет образов пакетов |
@@ -323,40 +323,60 @@ PGO: `tools/build.sh switch-pgo` → прогон с `--pgo-dump` → `python3 -
 
 ---
 
-## Состояние (0.3.0)
+## Состояние (0.4.0)
 
-Игра играется на Switch (0.3.0): меню, уровни (`1_Shreks_Swamp`, `3_The_Hunt_Part4`), катсцены, магазин, звук,
-ролики, геймпад, вибрация, сохранения; обе локализации. Все импорты реализованы; дифф-тесты без необъяснённых
-расхождений. В релизе **0.3.0** объединены Шаги 1–3 оптимизации и стабильности:
-* **D3D8-уровневый Command Stream на Core 2 + нативный `D3DDrv` + GPU-размытие теней**
-  (`runtime/hle/{gl_cs,d3d8*,com}.{c,h}`, `runtime/overrides_engine.c`, `runtime/ovr_orig_weak.c`, тесты
-  `d3d8_cs_test`/`perf_ovr_test`): перенос `d3d8_ff.c` на Core 2 под `#define GL_CS_NO_WRAP`, zero-copy слоты
-  (`DYN_SLOTS=4`) для динамических VB/IB, однопоточный COM (`com_create_st`), прямой C-интерфейс `d3d8_direct.h`
-  и нативные оверрайды `D3DDrv.dll!0x1281fe80` (`CommitState`), `0x12819eb0` (`SetMaterialPass`), `0x12802100`
-  (`ehvec_ctor`), 1-проходное GPU-размытие теней `UShadowBitmapMaterial::Get` (`Engine.dll!0x121e0050`),
-  вынос 13 слабых `ovr_orig_*` в `runtime/ovr_orig_weak.c`;
-* **ядро рекомпилятора `SNX_PIN` и L1I** (`recomp/{emit,gen}.py`, `runtime/{gen_rt.h,icall_pin.c,rt.c,abi.h}`,
-  `cmake/gen.cmake`, `CMakeLists.txt`, `tools/probe/hotorder.py`, `tools/pgo_fetch.py`): закрепление `CPU *c` в
-  `x28` (`-ffixed-x28`), инлайн `RT_RDTSC()` (`mrs cntpct_el0`) на Switch, слияние x87-сравнений,
-  `SNX_FPU_FLOAT32=1`, компактный `RT_ICALL` + `pin_wrap_000..3ff → rt_pin_call_native` + `rt_gnatives_cache[4096]`,
-  единый `rt_icall_slow`, компактная `RT_IC2` (32 КБ), `-fno-math-errno`, `SNX_NO_JT`, инлайнинг `REP_MOVS`/`REP_STOS`,
-  раздельный `hot_order.ld` Core 1 / Core 2 с поддержкой клонов GCC (`.part`/`.constprop`/`.isra`);
-* **нативные C/NEON-оверрайды, `FastLoad` и фиксы I/O** (`runtime/overrides_{engine,crt,core}.c`,
-  `platform/{platform.h,switch/mem.c}`, `runtime/hle/kernel32_file.c`, `host/boot/prof.c`, `runtime/game/rumble.c`,
-  тест `wfile_test`): NEON `BoxCheck`/`SphereCheck`, `MeshSkinVerts`, `USpriteEmitter::FillVertexBuffer`, нативный
-  `msvcr70!qsort` (fast16 introsort), листья `Core.dll`, `FastLoad` CPU boost вокруг `SaveGame`, фикс гонки
-  `hle_kernel32_WriteFile`, `FIMG_MAX=128 МБ` (`AllDialog.uax` в RAM), кеш оверлейных `.int`/`.rus`, буфер
-  `setvbuf` 256 КБ в `prof.c`, оптимизация `rumble.c`.
+Игра играется на Switch (0.4.0): меню, уровни (`1_Shreks_Swamp`, `3_The_Hunt_Part4`), катсцены, магазин, звук,
+ролики, честный 16:9 игровой HUD, радиальное колесо зелий на `ZL`, геймпад, вибрация, сохранения; обе
+локализации. Все импорты реализованы; дифф-тесты без необъяснённых расхождений.
 
-**Проверено на macOS arm64:**
-* `recomp check` 12/12 модулей и **70/70** оверрайдов на `en` и `rus`; `tests/test_recomp.py` **24/24**;
+* В релизе **0.4.0** добавлены консольный UX (Tier 1), сказочный UI и фикс I/O Switch: честный 16:9 игровой 2D HUD
+  (`UCanvas::DrawTile`/`WrappedPrint`/`MasterProcessPostRender`), сказочно-тавернный UI Shrek 2 в едином GL-батче
+  (`overlay.c`), радиальное колесо зелий на `ZL` со стеклянными колбами и плавным тактическим замедлением времени
+  (`~0.22×` через `rt_clock_*` и inline `RT_RDTSC`), HD Rumble 2.0 (O(1)-детекторы событий и 6-слотовый микшер),
+  консольная навигация меню левым стиком, улучшенные кривые камеры и `AnalogWalk`, живой `SETRES` Док ↔ Портатив
+  (`720p/900p/1080p`), апгрейд роликов Bink до `1024p`, телеметрия SaltyNX / NX-FPS (`platform/switch/nxfps.{h,c}`)
+  и страничная 4 КБ-изоляция буферов I/O в `runtime/hle/kernel32_file.c` (фикс `Data Abort 0x101` при `Save.tmp` и
+  `heap-use-after-free` в `find_first`).
+* В релизе **0.3.0** объединены Шаги 1–3 оптимизации и стабильности:
+  - **D3D8-уровневый Command Stream на Core 2 + нативный `D3DDrv` + GPU-размытие теней**
+    (`runtime/hle/{gl_cs,d3d8*,com}.{c,h}`, `runtime/overrides_engine.c`, `runtime/ovr_orig_weak.c`, тесты
+    `d3d8_cs_test`/`perf_ovr_test`): перенос `d3d8_ff.c` на Core 2 под `#define GL_CS_NO_WRAP`, zero-copy слоты
+    (`DYN_SLOTS=4`) для динамических VB/IB, однопоточный COM (`com_create_st`), прямой C-интерфейс `d3d8_direct.h`
+    и нативные оверрайды `D3DDrv.dll!0x1281fe80` (`CommitState`), `0x12819eb0` (`SetMaterialPass`), `0x12802100`
+    (`ehvec_ctor`), 1-проходное GPU-размытие теней `UShadowBitmapMaterial::Get` (`Engine.dll!0x121e0050`),
+    вынос 13 слабых `ovr_orig_*` в `runtime/ovr_orig_weak.c`;
+  - **ядро рекомпилятора `SNX_PIN` и L1I** (`recomp/{emit,gen}.py`, `runtime/{gen_rt.h,icall_pin.c,rt.c,abi.h}`,
+    `cmake/gen.cmake`, `CMakeLists.txt`, `tools/probe/hotorder.py`, `tools/pgo_fetch.py`): закрепление `CPU *c` в
+    `x28` (`-ffixed-x28`), инлайн `RT_RDTSC()` (`mrs cntpct_el0`) на Switch, слияние x87-сравнений,
+    `SNX_FPU_FLOAT32=1`, компактный `RT_ICALL` + `pin_wrap_000..3ff → rt_pin_call_native` + `rt_gnatives_cache[4096]`,
+    единый `rt_icall_slow`, компактная `RT_IC2` (32 КБ), `-fno-math-errno`, `SNX_NO_JT`, инлайнинг `REP_MOVS`/`REP_STOS`,
+    раздельный `hot_order.ld` Core 1 / Core 2 с поддержкой клонов GCC (`.part`/`.constprop`/`.isra`);
+  - **нативные C/NEON-оверрайды, `FastLoad` и фиксы I/O** (`runtime/overrides_{engine,crt,core}.c`,
+    `platform/{platform.h,switch/mem.c}`, `runtime/hle/kernel32_file.c`, `host/boot/prof.c`, `runtime/game/rumble.c`,
+    тест `wfile_test`): NEON `BoxCheck`/`SphereCheck`, `MeshSkinVerts`, `USpriteEmitter::FillVertexBuffer`, нативный
+    `msvcr70!qsort` (fast16 introsort), листья `Core.dll`, `FastLoad` CPU boost вокруг `SaveGame`, фикс гонки
+    `hle_kernel32_WriteFile`, `FIMG_MAX=128 МБ` (`AllDialog.uax` в RAM), кеш оверлейных `.int`/`.rus`, буфер
+    `setvbuf` 256 КБ в `prof.c`, оптимизация `rumble.c`.
+
+**Проверено на macOS arm64 (после Tier 1 UX, сказочного UI, slow-mo на колесе зелий и NX-FPS):**
+* `recomp check` 12/12 модулей и **73/73** оверрайдов на `en` и `rus`; `tests/test_recomp.py` **24/24**;
   `tests/test_public.py` 3/3 и `tools/check_public.py` (0 проблем);
-* `build/mac` и `build/mac-san` (ASan+UBSan): **14/14 CTest** (включая `wfile_test`, `d3d8_cs_test`,
-  `perf_ovr_test` и чистую линковку всех 12 `difftest_*` без `snx_hle`);
-* полный `tests/difftest/run_all.sh 1500 4` (`SNX_FPU_FLOAT32=0`, 12/12 модулей): **11 265 pass, 0 регрессий**;
-* перегенерация 12 модулей (`f32=0` и `f32=1`, инвариант `&(eax|…|edi)` = 0) и живые прогоны
-  `1_Shreks_Swamp.unr` (5/5 сверок `SNX_*_CHECK=1`, A/B `SNX_GPU_SHADOW_BLUR=1/0`, `SNX_RENDER_THREAD=0`) и
-  `3_The_Hunt_Part4.unr`: **0 расхождений/ошибок**, `AllDialog.uax` и `.int` в RAM (`386 MB`).
+* `build/mac` и `build/mac-san` (ASan+UBSan): **18/18 CTest** (включая `clock_scale_test`, `nxfps_test`,
+  расширенные `input_ui_test`, `rumble_test`, `config_test`, `hud_aspect_test`, чистую линковку 12 `difftest_*`
+  и сборку Switch `snx_boot.nro` с аудитом ELF: `_start` на `0x0`, 28/28 сильных `D ovr_orig_*`, символы
+  `nxfps_on_present`/`nxfps_pause`/`nxfps_exit`);
+* перегенерация 12 модулей `build/gen` и `build/gen-rus` (инвариант `&(eax|…|edi)` = 0) и живые прогоны
+  `1_Shreks_Swamp.unr`, `3_The_Hunt_Part4.unr`, `Book_FrontEnd.unr`, `SH2_Preamble.unr`: честный 16:9 HUD,
+  сказочно-тавернный UI Shrek 2 (колесо зелий со стеклянными колбами и плавным замедлением времени `~0.22×`,
+  Quick Menu из 11 пунктов, деревянно-пергаментная плашка `Saving...`, FPS-шильдик и тёплые пергаментные иконки
+  кнопок Switch), левый стик в меню/QM, события HD Rumble 2.0, апгрейд Bink до `1024p` в 1080p, живой
+  `SETRES 1600x900` (51 мс на macOS) и страничная изоляция буферов I/O в `runtime/hle/kernel32_file.c`
+  (фикс `Data Abort 0x101` на Switch в `ws_worker`/`fimg_worker` при `Save.tmp` и `heap-use-after-free` в
+  `find_first`, регрессия в `wfile_test` + прогон `3_The_Hunt_Part4` под ASan и загрузка `Save0.usa`).
+
+**Проверено на реальном Switch (0.4.0):** подтверждены честный 16:9 игровой HUD и радиальное колесо выбора зелий;
+фикс `Save.tmp`, slow-mo через inline `RT_RDTSC`, NX-FPS / Status Monitor, LRA-калибровка и стерео HD Rumble 2.0,
+горячий `SETRES` док↔портатив и авто-пауза при отсоединении геймпада — `[проверить]` на консоли.
 
 **Проверено на реальном Switch** (0.3.0, 1280×720, CPU 1020 МГц, полный режим памяти, `SNX_PIN=ON`, `-ffixed-x28`,
 `SNX_FPU_FLOAT32=1`, свежий PGO + `build/hot_order.ld` с клонами GCC):
@@ -384,7 +404,7 @@ FDIV, `fnstenv/fldenv` (не реализованы), `_j0/_j1/_jn` на кра�
 `eax` в `void`-обёртках `ovr_memcpy` (`D3DDrv!0x1281ed90`, `Engine!0x1204bc00`); Core — `appLoge` от
 отрицательного, scratch `eax` в `appQsort`.
 
-**Открытые задачи (после 0.3.0):**
+**Открытые задачи (после 0.4.0):**
 * **Топ-5 оставшихся функций Core 1 на Switch (резерв для тяжёлых сцен / p99):**
   1. `Engine.dll!0x121a3f90` (сортировка/подготовка StaticMesh и актёров — 3,47% self / 0,57 мс/кадр);
   2. `Engine.dll!0x121bba30` (обход видимых актёров сцены — 2,91% self / 0,48 мс/кадр, 6,73% incl);
@@ -392,12 +412,12 @@ FDIV, `fnstenv/fldenv` (не реализованы), `_j0/_j1/_jn` на кра�
   4. `Engine.dll!0x121bdfe0` (ядро `FLevelSceneNode::Render` — 1,96% self / 52,68% incl);
   5. `Engine.dll!0x121af780` (освещение/подготовка мешей — 1,94% self / 0,32 мс/кадр).
 * **Фризы:** остаток сохранения (`SavePackage`, ~347–364 мс), проверка `SnxProgramBins.bin` на Mesa Switch (`[проверить]`).
-* 2D HUD во время игры по-прежнему растянут в 16:9 (для страниц меню есть опциональный 4:3-pillarbox с 4:3-проекцией камеры, по умолчанию выключен).
-* Кооперативная остановка фоновых потоков `kernel32_file.c` и `CreateThread` (чтобы отказаться от `svcExitProcess`),
-  смена разрешения буфера (`setres`) при `OnOperationMode` (док ↔ портатив).
+* Кооперативная остановка фоновых потоков `kernel32_file.c` и `CreateThread` (чтобы отказаться от `svcExitProcess`).
 * **Android:** APK собирается в CI (`.github/workflows/android.yml`, без игры — `SNX_NO_GAME`) и запускается на
   телефонах (Adreno, Mali). Открыто: прослойка ES (`gles_shim.c`: смещение LOD, чтение DXT и глубины), кольцевой буфер
   для `STREAM`-вершин; не проверены на устройстве — правка бонусных уровней (`runtime/script_fix.c`), ролики больше
   кадра (`bink_movie_overlay`) и фоновое декодирование Bink (`bink_video_prefetch`).
-* Не проверены на железе Switch: загрузка сейвов, переходы между уровнями, окно фатальной ошибки,
-  HOME/сон/док/экранная клавиатура (`docs/CONSOLE.md`), визуальная сверка с ПК и Linux-сборка.
+* Не проверены на железе Switch: остальные функции 0.4.0 (slow-mo на колесе, NX-FPS / Status Monitor, HD Rumble 2.0
+  LRA/стерео, горячий `SETRES` док↔портатив, авто-пауза при отсоединении контроллера, фикс `Save.tmp`), загрузка
+  сейвов, переходы между уровнями, окно фатальной ошибки, HOME/сон/экранная клавиатура (`docs/CONSOLE.md`),
+  визуальная сверка с ПК и Linux-сборка.

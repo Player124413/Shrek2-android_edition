@@ -53,6 +53,13 @@ WRAPS["game.exe!=file_size"] = ("ovr_launch_file_size", 0)
 
 # Engine: Hor+ для широкого экрана (runtime/overrides_engine.c)
 WRAPS["Engine.dll!?UpdateMatrices@FCameraSceneNode@@UAEXXZ"] = ("ovr_engine_camera_matrices", 0)
+# Engine: честный 16:9 для игрового 2D HUD без растяжения и искажения GUI/шрифтов (runtime/overrides_engine.c)
+WRAPS["Engine.dll!?MasterProcessPostRender@UInteractionMaster@@QAEXPAVUCanvas@@@Z"] = (
+    "ovr_engine_master_post_render", 0)
+WRAPS["Engine.dll!?DrawTile@UCanvas@@UAEXPAVUMaterial@@MMMMMMMMMVFPlane@@1@Z"] = (
+    "ovr_engine_canvas_draw_tile", 0)
+WRAPS["Engine.dll!?WrappedPrint@UCanvas@@AAEXW4ERenderStyle@@AAH1PAVUFont@@MMHPBG@Z"] = (
+    "ovr_engine_canvas_wrapped_print", 0)
 # Engine: без сброса ресурсов рендера сразу после сохранения (runtime/overrides_engine.c)
 WRAPS["Engine.dll!?SaveGame@UGameEngine@@UAEXH@Z"] = ("ovr_engine_save_game", 0)
 WRAPS["Engine.dll!?Flush@UEngine@@UAEXH@Z"] = ("ovr_engine_flush", 0)

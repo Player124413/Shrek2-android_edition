@@ -6,6 +6,13 @@
 
 ### Android (не проверено на устройстве)
 
+- **Слияние с Ananasiy/shrekNX 0.4.0:** вибрация через общий микшер (`rumble_mix`), автопауза при отключении
+  геймпада, ролики `*1024.bik` на 900p/1080p (на Android не включаются — дольше декодируются, а ролик больше кадра
+  порт выводит сам), шрифт с засечками в оверлее (на Android — Noto Serif / Droid Serif, если есть).
+- **Экранное управление — только нужное:** стик, «Удар», «Прыжок», «Зелья» со стрелками слота, «Меню» и шестерёнка
+  редактора. Крестовина, правый стик, ZR, «−», «Центр», Esc, «Ввод» и зелья 1–9 из редактора убраны (раскладка
+  версии 5; положения оставшихся кнопок из старой сохраняются). Убран переключатель «Прятать при геймпаде» —
+  остался только «Экранное управление» вкл/выкл.
 - **Слияние с Ananasiy/shrekNX 0.3.0:** поток рендера D3D8 на отдельном ядре (вызовы GL — только в нём),
   нативный `D3DDrv`, кеш бинарников программ GL `System/SnxProgramBins.bin` (на Android заменил отдельный кэш
   `SNX_SHADER_CACHE`; бинарники — своей сборки, `SNX_SHADER_CACHE=0` — выключить), гамма-LUT в пост-проходе (на ES —
@@ -125,6 +132,105 @@
 - **Обновления:** постоянный ключ подписи и растущий `versionCode` — новая версия ставится поверх старой.
 - **Авторы:** окно «О порте» (Player1444, t.me/player1444ports, спасибо Ananasiy/shrekNX) при первом запуске.
 - **CI:** сборка с игрой по ссылке из «Run workflow»; артефакт — сам APK, без zip.
+
+## 0.4.0 — 2026-12-03
+
+Крупное обновление консольного UX без потери производительности Core 1 / Core 2: честный 16:9 для игрового
+2D HUD, сказочно-книжный UI Shrek 2, радиальное колесо зелий на `ZL` с тактическим замедлением времени,
+HD Rumble 2.0 с O(1)-детекторами событий и 6-слотовым микшером, консольная навигация меню левым стиком,
+улучшенные кривые стиков и камеры, живой `SETRES` Док ↔ Портатив (`720p/900p/1080p`), апгрейд роликов Bink до
+`1024p`, телеметрия SaltyNX / NX-FPS и фикс падения `Data Abort 0x101` при автосохранении на Switch. Готовые
+игровые NRO не распространяются.
+
+**Проверено на реальном Switch:** честный 16:9 игровой 2D HUD и радиальное колесо выбора зелий (фикс `Save.tmp`,
+замедление времени через inline `RT_RDTSC`, NX-FPS / Status Monitor, LRA-калибровка и стерео HD Rumble 2.0,
+живой `SETRES` Док ↔ Портатив и авто-пауза при отсоединении геймпада — `[проверить]` на консоли).
+
+**Проверено на macOS arm64:** CTest 18/18 (включая ASan+UBSan), `tests/test_recomp.py` 24/24, `recomp check`
+12/12 и 73/73 оверрайдов (EN и RUS), `tests/test_public.py` 3/3, `tools/check_public.py` (0 проблем), живые
+прогоны `1_Shreks_Swamp.unr`, `3_The_Hunt_Part4.unr`, `Book_FrontEnd.unr` и `SH2_Preamble.unr`.
+
+### Добавлено и улучшено
+
+- **Сказочно-книжный UI Shrek 2, тактическое замедление времени на колесе зелий и телеметрия NX-FPS / Status Monitor**
+  (`runtime/hle/overlay.{h,c}`, `runtime/game/potion.{h,c}`, `runtime/game/menu.c`, `runtime/rt.{h,c}`,
+  `runtime/gen_rt.h`, `runtime/hle/d3d8_ff.c`, `host/boot/{input,main}.{h,c}`, `platform/window.c`,
+  `platform/switch/nxfps.{h,c}`, `tests/rt/{clock_scale_test,nxfps_test,input_ui_test}.c`):
+  - **Сказочный стиль Shrek 2 в едином GL-батче (`overlay.c`)**: добавлены 9-slice деревянные таблички с двойной
+    золотой рамкой и угловыми заклёпками (`ov_wood_panel`), скруглённые шильдики (`ov_pill_badge`), стеклянные
+    колбы зелий (круглые питьевые и гранёные метательные с жидкостью, пробкой и бликом), мягкая виньетка
+    (`ov_vignette`), книжная типографика (`Georgia Bold` на macOS, двойная тень эспрессо `#140A04`, глифы `×` и
+    `—`) и тёплые пергаментные иконки кнопок Switch (`#F4E8CE`); в единый стиль переведены колесо зелий (90 мс
+    ease-out, медальон, колбы, шильдики `×N`, лента `Выпить`/`Бросить`), Quick Menu, плашка `Saving...` /
+    `Сохранение...` с вращающимся магическим кольцом и искорками, компактный FPS-шильдик (вместо 7-сегментного
+    `glClear`), подсказка `⊖ Пропустить` и легенда меню;
+  - **Тактическое замедление времени на колесе зелий (`~0.22×`)**: потокобезопасное плавное масштабирование
+    гостевых часов (`rt_clock_set_target_scale`/`rt_clock_reset_scale`, трапециевидное интегрирование ~90 мс,
+    lock-free быстрый путь в `rt_rdtsc` и `RT_RDTSC` Switch с нулевой ценой при `1.0×`, `LevelInfo.TimeDilation`
+    и сейвы не затрагиваются), золотисто-изумрудная аура по краям экрана, настройка `[Pad] PotionSlowMo=True` в
+    `Snx.ini` и Quick Menu, и гарантированный сброс в `1.0×` при отпускании `ZL`, отмене `B`, открытии Quick Menu
+    или меню игры, роликах/катсценах, потере фокуса, отключении геймпада и выходе;
+  - **Отдача FPS в SaltyNX / NX-FPS для Status Monitor Overlay на Switch (`platform/switch/nxfps.{h,c}`)**:
+    однократная ленивая инициализация по порту `SaltySD` (`GetSharedMemoryHandle` + `CheckIfSharedMemoryAvailable`
+    + немедленное закрытие IPC-сессии), 0 IPC и 0 SVC в кадре (`plat_swap`), скользящее окно 10 кадров,
+    `pluginActive` heartbeat и мгновенный no-op при отсутствии SaltyNX (`[проверить]` на консоли).
+- **Честный 16:9 игровой 2D HUD без растяжения** (`recomp/overrides.py`, `runtime/overrides_engine.c`,
+  `runtime/ovr_orig_weak.c`, `tests/rt/hud_aspect_test.c`):
+  - перехват `Engine.dll!0x1200a9ac` (`UCanvas::DrawTile`), `0x120020f9` (`UCanvas::WrappedPrint`) и `0x1200b5dc`
+    (`UInteractionMaster::MasterProcessPostRender`) переводит иконки и полосы `SHHud` в пропорции 1:1 с привязкой
+    к левому/центральному/правому краям 16:9, сохраняя полноэкранные фейды, полосы катсцен, глифы текста 1:1
+    (включая 2-проходный `Canvas.DrawShadowText`) и GUI-меню; переключается в Quick Menu (`HUD 16:9`) и `Snx.ini`
+    (`[Overlay] HudAspect16x9=True`, откат `SNX_HUD_ASPECT=0`).
+- **HD Rumble 2.0 и O(1)-детекторы игровых событий** (`runtime/game/uobj.{h,c}`, `runtime/game/rumble.{h,c}`,
+  `runtime/hle/misc.c`, `host/boot/rumble_mix.{h,c}`, `host/boot/input.c`, `host/boot/main.c`, `tests/rt/rumble_test.c`):
+  - 6-слотовый микшер (4 одноразовых по приоритету + 2 непрерывных с TTL 80 мс), ADSR-огибающие, мягкое смешивание
+    `1 - prod(1-a)` раздельно по L/R, стерео-панорама по `BaseCam.vForward`, профили частот LRA на Switch,
+    жёсткий анти-IPC-спам (0 вызовов в покое, ≤60 Гц на Switch / ≤45 Гц на SDL), настройка `RumbleStrength`
+    `0..150%` (шаг 10%) в Quick Menu и `Snx.ini`, UI-тики и гарантированное гашение при паузе/HOME/сне/QM/выходе
+    (включая аварийный lock-free путь в `on_trap`);
+  - новые O(1)-события: тряска камеры `BaseCam` (`SimpleShake`, `ClientShake`, `TrainShake`), приземление с высоты,
+    Ground Slam, батут, двойной прыжок, `StateNode`-события (зелья, рычаг, спецатака, нокбэк), инвентарь
+    (монеты, клеверы, зелья, постеры, лечение), скольжение и вход в воду; исправлен `MaxHealth` героя по клеверам
+    `ShamrockCollection.iNumItems` и подавлены ложняки в катсценах и при смене пешки.
+- **Радиальное колесо зелий на `ZL`, консольная навигация и стики** (`runtime/game/potion.{h,c}`,
+  `runtime/game/menu.{h,c}`, `runtime/hle/overlay.{h,c}`, `host/boot/input.c`, `host/boot/config.c`,
+  `tests/rt/input_ui_test.c`, `tests/rt/config_test.c`):
+  - удержание `ZL` (≥120 мс или наклон правого стика >0.35) открывает радиальное колесо поверх кадра с динамическими
+    секторами по имеющимся зельям (`Level.InventoryCarrierPawn.Inventory`, с учётом swap слотов 1↔5 в `SHGame.u`)
+    при нулевой стоимости в обычном кадре; быстрые аккорды `<120 мс` сохранены; переключатель `Potion Wheel` /
+    `Колесо зелий` добавлен в Quick Menu;
+  - в меню игры и Quick Menu левый стик переведён на дискретную навигацию по фокусу, правый стик оставлен для
+    свободного курсора; исправлены `bIgnoreEscape` на `SHInGameMenuPosterPopUp`/`SHPotionSelectMenu`, выход из
+    `ShFEGUIPage.AmDeleteing` по `B`, стартовый фокус на `NO` в диалогах подтверждения, контекстная легенда,
+    подсказка `⊖ Пропустить` в роликах/катсценах и оставшиеся EN/RU тексты подсказок;
+  - в `User.ini` отключены ПК-искажения камеры (`MouseSmoothingMode=0`, `MouseAccelThreshold=0.0`), добавлена
+    консольная кривая правого стика с плавным ускорением на краю (`CameraSpeed=52`), аналоговая ходьба/бег
+    (`AnalogWalk=True` через `Joy7=Walking` с гистерезисом) и авто-пауза при отключении контроллера.
+- **Бесшовный Док ↔ Портатив (`setres`), Bink 1024p и индикатор сохранения** (`runtime/hle/d3d8*.c`,
+  `runtime/hle/bink.{h,c}`, `platform/{platform.h,window.c}`, `host/boot/main.c`, `runtime/hle/overlay.{h,c}`):
+  - добавлен режим `1600×900` в `g_modes`, исправлен сброс `vs/ps/base_vertex/light_set` в `set_defaults` /
+    `x_reset_defaults`, реализован живой `SETRES` из `pump_hook` (дебаунс 250 мс, вне ролика и `rec_sb`, под
+    `FastLoad`) и выбор `Docked Res` (`720p`/`900p`/`1080p`, по умолчанию `1080p`) в Quick Menu (`[проверить]` на
+    Switch);
+  - ролики Bink при `bb_h >= 768` автоматически используют `*1024.bik`, исправлена очистка полей в `write_movie` и
+    защита от двойного pillarbox при `MenuAspect4x3=True`; добавлена плашка `Saving...`/`Сохранение...` после
+    `UGameEngine::SaveGame`.
+
+### Исправлено
+
+- **Падение `Data Abort 0x101` на Nintendo Switch при автосохранении на переходе между уровнями**
+  (`runtime/hle/kernel32_file.c`, `tests/rt/wfile_test.c`):
+  - на Horizon OS IPC `fsFileWrite`/`fsFileRead` (`HipcMapAlias`, `LockForIpcUserBuffer`) временно снимает права
+    записи (`Perm_R`) или доступа (`Perm_None`) со всех 4 КБ страниц переданного буфера; фоновый поток `ws_worker`
+    писал прямо из `f->wbuf + f->wsent`, из-за чего параллельный `memcpy` гостя в `hle_kernel32_WriteFile`
+    (возврат `TLazyArray::Serialize` на 4 байта назад или продолжение на той же 4 КБ странице) ронял игру с
+    `host exception 0x101` в `memmove` (`str w6, [x0]`);
+  - `ws_post` теперь копирует отдаваемый кусок в собственный 4 КБ-выровненный буфер `g_ws_buf` (`io_page_alloc`),
+    `fimg_worker` читает через выделенный 4 КБ-выровненный буфер `FIMG_CHUNK`, буферы `f->wbuf` и `g_rb[].data`
+    выделяются по целым 4 КБ страницам, а невыровненные крупные чтения/записи `g_mem` (`read_at`, `write_range_staged`)
+    идут через 4 КБ-выровненные промежуточные буферы;
+  - попутно устранён `heap-use-after-free` в `find_first` (`runtime/hle/kernel32_file.c`) при чтении `f->count`
+    после `close_find(f)`.
 
 ## 0.3.0 — 2026-11-24
 

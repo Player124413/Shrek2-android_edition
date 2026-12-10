@@ -22,6 +22,12 @@ u32 uo_find_class(const char *name);       // объект-класс по им�
 int uo_is_a_class(u32 obj, u32 cls);       // то же, что uo_is_a, по указателю на класс
 u32 uo_count(void);                        // размер GObjObjects (с пустыми ячейками)
 u32 uo_at(u32 i);                          // объект или 0
+// Индекс FName по ASCII-строке (без учёта регистра); -1 — нет такого имени (ищется раз за эпоху GC и кешируется)
+s32 uo_find_fname(const char *name);
+// Текущее состояние UnrealScript объекта (индекс FName из StateFrame->StateNode->Name, O(1)); -1 — нет состояния
+s32 uo_state_fname(u32 obj);
+// Проверка IsInState по кешированному индексу FName (обход цепочки SuperField узла состояния, O(1))
+int uo_is_in_state_fname(u32 obj, s32 state_fname);
 
 // Свойство класса (ищется и в предках): смещение в объекте и маска для bool; 0 — нет такого.
 typedef struct {

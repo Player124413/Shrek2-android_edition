@@ -17,6 +17,30 @@ static u32 g_vt_dev;
 
 d3ddev *d3d8_dev(void) { return g_dev; }
 
+int d3d8_backbuffer_size(u32 *w, u32 *h)
+{
+    d3ddev *d = g_dev;
+    if (!d || !d->bb_w || !d->bb_h)
+        return 0;
+    if (w)
+        *w = d->bb_w;
+    if (h)
+        *h = d->bb_h;
+    return 1;
+}
+
+int d3d8_frame_ready_for_setres(unsigned *bb_w, unsigned *bb_h)
+{
+    d3ddev *d = g_dev;
+    if (!d || d->frame < 5 || d->rec_sb)
+        return 0;
+    if (bb_w)
+        *bb_w = (unsigned)d->bb_w;
+    if (bb_h)
+        *bb_h = (unsigned)d->bb_h;
+    return 1;
+}
+
 static float rdf(u32 a)
 {
     float f;
@@ -56,7 +80,7 @@ enum {
     RS_NORMALORDER = 173,
 };
 
-static void set_defaults(d3ddev *d)
+void d3d8_dev_reset_defaults(d3ddev *d)
 {
     memset(d->rs, 0, sizeof d->rs);
     d->rs[RS_ZENABLE] = d->autodepth ? 1 : 0;
@@ -113,6 +137,10 @@ static void set_defaults(d3ddev *d)
         identity(d->texm[s]);
     memset(d->material, 0, sizeof d->material);
     memset(d->light_on, 0, sizeof d->light_on);
+    memset(d->light_set, 0, sizeof d->light_set);
+    d->base_vertex = 0;
+    d->vs = 0;
+    d->ps = 0;
     d->vp[0] = d->vp[1] = 0;
     d->vp[2] = d->bb_w;
     d->vp[3] = d->bb_h;
@@ -120,6 +148,8 @@ static void set_defaults(d3ddev *d)
     d->vpz[1] = 1.0f;
     d3d8_cmd_reset_defaults(d, d->autodepth != NULL, d->bb_w, d->bb_h);
 }
+
+static void set_defaults(d3ddev *d) { d3d8_dev_reset_defaults(d); }
 
 // ================================================================ гранулярное изменение состояния и StateBlocks
 // Вспомогательные функции изменения состояния устройства (общие для Set* и ApplyStateBlock):

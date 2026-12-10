@@ -28,6 +28,9 @@ int game_menu_is_rus(void);  // 1 — русская локализация
 int game_menu_open(int *focus);
 // Кнопка «назад» на открытой странице (подпись BACK, CANCEL или NO): 1 и её прямоугольник, 0 — нет.
 int game_menu_back(game_rect *r);
+// Главная страница книги (ShFEGUIPage): активен ли режим удаления сохранения (AmDeleteing), и запрос отмены по B.
+int game_menu_is_deleting(void);
+void game_menu_cancel_delete(void);
 
 // Запросы с геймпада (любой поток; исполняются в следующем кадре)
 void game_menu_nav(int dir);    // фокус на соседний элемент: 0 вверх, 1 вниз, 2 влево, 3 вправо

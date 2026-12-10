@@ -320,6 +320,7 @@ static const char *const g_joy_bindings[][2] = {
     {"Joy4", "CenterView"},                          // Y — камера за спину
     {"Joy5", "PrevSkill | CameraSpeedDown"},         // L — как колесо мыши
     {"Joy6", "NextSkill | CameraSpeedUp"},           // R
+    {"Joy7", "Walking"},                             // ZL свободен в DirectInput — сигнал AnalogWalk (Button bRun)
     {"Joy8", "Use | Fire"},                          // ZR — как Enter
     {"Joy9", "BypassCutscene | StopMoviePlayback"},  // Minus — пропустить ролик
     {"Joy10", "EscHandler"},                         // Plus — меню
@@ -448,6 +449,8 @@ static prompt_rule g_prompt_rules[] = {
     {"Click to ", "Select to "},
     {"Use the slider to adjust the speed of your mouse", "Use the slider to adjust the camera speed"},
     {"=MOUSE SPEED", "=LOOK SPEED"},
+    {"=Mouse Speed", "=Look Speed"},
+    {"=Invert Mouse", "=Invert Camera"},
     {"Use the Arrow Keys to move", "Use the Left Stick to move"},
     {"Push the Up Arrow or W Key to move forward", "Push the Left Stick up to move forward"},
     {"Push the Down Arrow or S Key to move backwards", "Push the Left Stick down to move backwards"},
@@ -475,11 +478,10 @@ static prompt_rule g_prompt_rules[] = {
     {"Hit your space bar to bring up your potion menu.", "Press the - button to bring up your potion menu."},
     {"To bring up your potion menu just hit your space bar.", "To bring up your potion menu just press the - button."},
     {"by hitting the key on your number pad that corresponds to that potion",
-     "by holding ZL and pressing the button that corresponds to that potion"},
+     "by holding ZL and pointing the right stick at that potion"},
     {"You can also use the 1-9 numbers on your keyboard to use a potion, but you have to be smart enough to know "
      "which number corresponds to which potion.",
-     "You can also hold ZL and press a button to use a potion, but you have to be smart enough to know which button "
-     "corresponds to which potion."},
+     "You can also hold ZL and use the right stick to pick a potion from the wheel."},
     {"Just click on the potion", "Just select the potion"},
     {"Click on the potion", "Select the potion"},
     {"Click 'cancel'", "Select 'cancel'"},
@@ -517,6 +519,7 @@ static prompt_rule g_prompt_rules_rus[] = {
     {"Используйте ползунок, чтобы настроить скорость реакции мыши.", "Используйте ползунок, чтобы настроить скорость камеры."},
     {"=СКОРОСТЬ МЫШИ", "=СКОРОСТЬ КАМЕРЫ"},
     {"=Скорость мыши", "=Скорость камеры"},
+    {"=Invert Mouse", "=Инверсия камеры"},
     {"Чтобы двигаться, используйте клавиши со стрелками", "Чтобы двигаться, используйте левый стик"},
     {"Чтобы пройти вперед, нажмите стрелку вверх или клавишу [W]", "Чтобы пройти вперед, наклоните левый стик вверх"},
     {"Чтобы отойти назад, нажмите стрелку вниз или клавишу [S]", "Чтобы отойти назад, наклоните левый стик вниз"},
@@ -547,9 +550,10 @@ static prompt_rule g_prompt_rules_rus[] = {
      "Подходи к ним и нажимай A — ты их поднимешь. А потом еще раз нажимай"},
     {"нажмите пробел.", "нажмите кнопку -."},
     {"Каждому соответствует клавиша с цифрой. Одно нажатие — и вы его используете!",
-     "Каждому соответствует кнопка: зажмите ZL и нажмите ее — и вы его используете!"},
+     "Зажмите ZL и выберите зелье правым стиком — отпустите, и вы его используете!"},
     {"можете нажимать на клавиши с цифрами, только запомните хорошенько, какой цифре",
-     "можете зажать ZL и нажимать кнопки, только запомните хорошенько, какой кнопке"},
+     "можете зажать ZL и выбрать зелье правым стиком на колесе — сразу видно, где"},
+    {"Щелкните по зелью, которое хотите купить.", "Выберите зелье, которое хотите купить."},
     {"два раза левой кнопкой мышки щелкнуть", "два раза кнопку A нажать"},
     {"щелкни два раза кнопкой мыши", "нажми два раза A"},
     {"Щелкни два раза левой кнопкой мыши", "Нажми два раза A"},
@@ -560,6 +564,8 @@ static prompt_rule g_prompt_rules_rus[] = {
     {"щелкнуть левой кнопкой мыши", "нажать A"},
     {"щелкая левой кнопкой мыши", "нажимая A"},
     {"щелкай левой кнопкой мыши", "нажимай A"},
+    {"левой кнопкой мыши щелкни", "нажми A"},
+    {"щелкни правой кнопкой мыши", "нажми B"},
     {"Нажми левую кнопку мыши", "Нажми A"},
     {"нажми левую кнопку мыши", "нажми A"},
     {"нажимай левую кнопку мыши", "нажимай A"},
@@ -753,6 +759,10 @@ void boot_config_apply(int res_w, int res_h)
                 set(user, "Engine.Input", g_cheat_bindings[i][0], g_cheat_bindings[i][1]);
         fprintf(stderr, "[config] cheats: NumPad2-9 bound\n");
     }
+    // Отключаем встроенное сглаживание и акселерацию мыши UE2: у JoyU/JoyV нет Count bXAxis (искажало SmoothMouse),
+    // а AccelerateMouse поверх кривой стика создавало двойную нелинейность на малых углах.
+    set(user, "Engine.PlayerInput", "MouseSmoothingMode", "0");
+    set(user, "Engine.PlayerInput", "MouseAccelThreshold", "0.0");
     prompts_apply();
     vfs_changed();  // game.ini, User.ini и .int могли появиться в оверлее
 }

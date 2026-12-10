@@ -8,6 +8,8 @@
 // BinkCopyToBuffer переводит его в формат поверхности; время и номера кадров — как у SDK.
 // Структуры SDK в гостевой памяти: BINK (Width, Height, Frames, FrameNum (с 1), LastFrameNum, FrameRate,
 // FrameRateDiv, ...), BINKTRACK (Frequency, Bits, Channels, MaxSize, bink, ...), BINKSUMMARY.
+#include <ctype.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -49,9 +51,13 @@ typedef struct {
     u64 tick_ns;           // последний вызов игры по этому ролику (кадр, звук, копия)
     u64 stats_ns, copy_ns; // статистика (movie_stats): начало отрезка, время перевода кадров
     u32 copy_n;
+    int is_video_file;     // 1 — открыт файловый видеоролик (не BINKFROMMEMORY и w/h > 0)
 } bink;
 
 static bink *g_bink[MAX_BINK];
+static _Atomic int g_video_active;
+
+int bink_is_playing(void) { return atomic_load_explicit(&g_video_active, memory_order_relaxed) > 0; }
 
 static bink *by_obj(u32 obj)
 {
@@ -87,6 +93,10 @@ static void bink_destroy(bink *b)
 {
     if (!b)
         return;
+    if (b->is_video_file) {
+        b->is_video_file = 0;
+        atomic_fetch_sub_explicit(&g_video_active, 1, memory_order_relaxed);
+    }
     for (int t = 0; t < 4; t++) {
         if (b->tracks[t])
             heap_free(heap_process(), b->tracks[t]);
@@ -391,6 +401,38 @@ static void video_decode_to(bink *b, u32 f)
     movie_stats(b);
 }
 
+// При высоте заднего буфера >= 768 (900p/1080p) пробуем заменить <stem>.bik на <stem>1024.bik через vfs_find:
+// скрипты SHMovieManager / ResolutionBasedMovieTrigger проверяют точное равенство FullscreenViewportX == 1024
+// и на 900p/1080p падают в 800x600 (640x480 для KWLogo). В 720p (bb_h < 768) НЕ апгрейдим, т.к.
+// FBinkMovie::RenderToNative (D3DDrv.dll!0x128244b3) пропускает BinkCopyToBuffer при bink->Height > desc.Height.
+static int try_upgrade_1024(const char *rel, char *host, size_t host_cap)
+{
+#ifdef __ANDROID__
+    // телефоны: ролик 1024p декодируется в 1,6 раза дольше 800x600 (реклама зелья и так проседала), а ролик
+    // больше кадра порт всё равно выводит сам (bink_movie_overlay) — остаёмся на обычных
+    (void)rel;
+    (void)host;
+    (void)host_cap;
+    return 0;
+#endif
+    u32 bb_w = 0, bb_h = 0;
+    if (!d3d8_backbuffer_size(&bb_w, &bb_h) || bb_h < 768u)
+        return 0;
+    size_t len = strlen(rel);
+    if (len < 5 || tolower((unsigned char)rel[len - 4]) != '.' || tolower((unsigned char)rel[len - 3]) != 'b' ||
+        tolower((unsigned char)rel[len - 2]) != 'i' || tolower((unsigned char)rel[len - 1]) != 'k')
+        return 0;
+    size_t stem = len - 4;
+    if (stem >= 4 && memcmp(rel + stem - 4, "1024", 4) == 0)
+        return 0;
+    if (len + 5 > 512)
+        return 0;
+    char alt_rel[512];
+    memcpy(alt_rel, rel, stem);
+    memcpy(alt_rel + stem, "1024.bik", 9);
+    return vfs_find(alt_rel, host, host_cap);
+}
+
 // BinkOpen(name, flags): имя файла гостя или (BINKFROMMEMORY) указатель на данные
 void hle_binkw32__BinkOpen_8(CPU *c)
 {
@@ -423,6 +465,7 @@ void hle_binkw32__BinkOpen_8(CPU *c)
             fprintf(stderr, "[bink] BinkOpen(%s): not found\n", name);
             RET(2, 0);
         }
+        int upgraded = try_upgrade_1024(rel, host, sizeof host);
         fp = fopen(host, "rb");
         if (!fp)
             RET(2, 0);
@@ -440,7 +483,7 @@ void hle_binkw32__BinkOpen_8(CPU *c)
             fclose(fp);
             RET(2, 0);
         }
-        fprintf(stderr, "[bink] BinkOpen(%s) %u bytes (stream)\n", name, size);
+        fprintf(stderr, "[bink] BinkOpen(%s)%s %u bytes (stream)\n", name, upgraded ? " [1024p]" : "", size);
     }
     int from_file = !(flags & BINKFROMMEMORY);
     int slot = -1;
@@ -474,6 +517,10 @@ void hle_binkw32__BinkOpen_8(CPU *c)
     b->tick_ns = rt_ticks_ns();
     if (b->movie)
         fprintf(stderr, "[bink] movie %ux%u, %u frames\n", b->w, b->h, b->frames);
+    if (!(flags & BINKFROMMEMORY) && b->w > 0 && b->h > 0) {
+        b->is_video_file = 1;
+        atomic_fetch_add_explicit(&g_video_active, 1, memory_order_relaxed);
+    }
     if (b->w > 0 && b->h > 0 && b->w <= MAX_BINK_DIM && b->h <= MAX_BINK_DIM) {
         b->vid = bink_video_new(b->sig, b->video_flags, b->w, b->h);
         if (!b->vid)

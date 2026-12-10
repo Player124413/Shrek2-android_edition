@@ -57,9 +57,6 @@ class Settings(private val ctx: Context) {
     var touchEnabled: Boolean
         get() = p.getBoolean("touchEnabled", true)
         set(v) { p.edit().putBoolean("touchEnabled", v).commit() }
-    var hideWithGamepad: Boolean
-        get() = p.getBoolean("hideWithGamepad", true)
-        set(v) { p.edit().putBoolean("hideWithGamepad", v).commit() }
     var opacity: Float
         get() = p.getFloat("opacity", 0.6f)
         set(v) { p.edit().putFloat("opacity", v).commit() }

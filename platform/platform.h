@@ -3,6 +3,8 @@
 // линковались без дополнительных зависимостей.
 #pragma once
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +22,14 @@ static inline void rt_platform_cpu_boost(int on) { (void)on; }
 static inline void rt_platform_cpu_boost_reset(void) {}
 static inline void rt_platform_thread_background(void) {}
 #endif
+
+// Смена режима экрана (Switch OnOperationMode или выбор разрешения в Quick Menu, реализовано в platform/window.c):
+// пометить режим изменённым и запомнить текущую метку времени для дебаунса 250 мс;
+void plat_mark_mode_dirty(void);
+// проверить, истёк ли дебаунс 250 мс (1 — пора применить SETRES, флаг атомарно сброшен);
+int plat_poll_mode_change(uint64_t now_ns);
+// работает ли консоль в док-станции (Switch: AppletOperationMode_Console; на ПК всегда 0).
+int plat_is_docked(void);
 
 #ifdef __cplusplus
 }

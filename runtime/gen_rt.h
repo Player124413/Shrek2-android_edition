@@ -140,16 +140,29 @@ void rt_icall_slow(u32 t, u64 *ic) RT_HIDDEN;
     } while (0)
 #endif
 
-// На Switch rdtsc (appCycles для статистики GStats UE2) инлайнится прямо через системный счётчик ARM cntpct_el0
-// (19,2 МГц -> нс: t * 625 / 12, совпадает с rt_ticks_ns в runtime/rt.c): убирает bl rt_rdtsc, проверку
-// rt_rdtsc_hook и сброс caller-saved регистров в горячих функциях D3DDrv/Engine. На хосте (и в difftest с
+// На Switch rdtsc (appCycles для статистики GStats и DeltaTime в game.exe!0x1090e068) в обычном режиме 1.0x
+// инлайнится через системный счётчик ARM cntpct_el0 (19,2 МГц -> нс: t * 625 / 12) с lock-free вычитанием
+// смещения rt_clock_off_fast и сохранением строгой монотонности через rt_clock_last_fast; при активном
+// замедлении времени или паузе (rt_clock_slow_active != 0) уходит в rt_rdtsc(). На хосте (и в difftest с
 // rt_rdtsc_hook) вызывается обычная rt_rdtsc().
 #if defined(__SWITCH__) && defined(__aarch64__)
+extern int rt_clock_slow_active;
+extern u64 rt_clock_off_fast;
+extern u64 rt_clock_last_fast;
 static inline __attribute__((always_inline)) u64 RT_RDTSC(void)
 {
+    if (__builtin_expect(__atomic_load_n(&rt_clock_slow_active, __ATOMIC_ACQUIRE), 0))
+        return rt_rdtsc();
     u64 t;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
-    return (t * 625ull) / 12ull;
+    u64 raw = (t * 625ull) / 12ull;
+    u64 off = __atomic_load_n(&rt_clock_off_fast, __ATOMIC_ACQUIRE);
+    u64 v = raw >= off ? raw - off : 0;
+    u64 prev = __atomic_load_n(&rt_clock_last_fast, __ATOMIC_ACQUIRE);
+    while (v > prev && !__atomic_compare_exchange_n(&rt_clock_last_fast, &prev, v, 1, __ATOMIC_RELEASE,
+                                                    __ATOMIC_RELAXED))
+        ;
+    return v > prev ? v : prev;
 }
 #else
 #define RT_RDTSC() rt_rdtsc()

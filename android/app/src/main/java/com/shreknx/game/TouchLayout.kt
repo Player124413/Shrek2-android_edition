@@ -9,7 +9,7 @@ import java.io.File
 // Файл filesDir/touch_layout.json правят и лаунчер (редактор), и игра (редактор поверх игры) — поэтому файл, а не
 // SharedPreferences (у тех свой кеш в каждом процессе). Сохраняются только изменяемые поля по id: новые элементы
 // из будущих версий появляются со значениями по умолчанию.
-enum class Kind { BUTTON, STICK, DPAD }
+enum class Kind { BUTTON, STICK }
 
 class Control(
     val id: String,
@@ -21,42 +21,29 @@ class Control(
     var visible: Boolean = true,
     var opacity: Float = 1f,   // множитель общей прозрачности
     val button: Int = -1,      // бит кнопки геймпада (SnxNative.*) или -1
-    val vk: Int = 0,           // клавиша Windows (VK_*), если не кнопка
-    val rightStick: Boolean = false,
     var floating: Boolean = false,  // стик появляется там, где коснулись (в своей половине экрана)
     var toggle: Boolean = false,    // кнопка залипает: нажал — держится до следующего нажатия
 ) {
-    fun copy() = Control(id, kind, label, x, y, size, visible, opacity, button, vk, rightStick, floating, toggle)
+    fun copy() = Control(id, kind, label, x, y, size, visible, opacity, button, floating, toggle)
 }
 
 object TouchLayout {
     private const val FILE = "touch_layout.json"
-    // 2: стики по умолчанию статичные (в 1 левый был плавающим); 3: Minus был виден («Пропуск»); 4: снова скрыт
-    // (ролики пропускает «Меню»)
-    private const val VERSION = 4
+    // 2: стики по умолчанию статичные (в 1 левый был плавающим); 3: Minus был виден («Пропуск»); 4: снова скрыт;
+    // 5: на экране только нужное — стик, «Удар», «Прыжок», «Зелья» со слотом и «Меню» (крестовина, правый стик,
+    // ZR, «−», «Центр», Esc, «Ввод» и зелья 1–9 убраны: из старых раскладок их id просто не читаются)
+    private const val VERSION = 5
 
     // По умолчанию — как на геймпаде Switch (docs/CONSOLE.md, «Раскладка»): A — удар, B — прыжок, Plus — меню,
-    // ZL — второй слой (с ним A/B — зелья). L/R (колесо мыши: смена навыка, скорость камеры), Y «Камера» (камера за
-    // спину; есть скрытая «Центр») и X «Действие» (Use — в игре не нужен) на экране не нужны и убраны; из старых
-    // раскладок «l», «r», «y», «x» просто не читаются
+    // ZL — «Зелья» (короткое нажатие — выпить зелье слота, стрелки — сменить слот; с A/B — слой ZL). Камера —
+    // пальцем по свободному месту экрана, шестерёнка ☼ в левом верхнем углу — редактор раскладки
     fun defaults(): List<Control> = listOf(
         Control("lstick", Kind.STICK, "", 0.14f, 0.70f, 0.38f),  // статичный: не ездит под пальцем
         Control("a", Kind.BUTTON, L.t("Удар", "Attack"), 0.915f, 0.66f, 0.17f, button = SnxNative.A),
         Control("b", Kind.BUTTON, L.t("Прыжок", "Jump"), 0.825f, 0.83f, 0.17f, button = SnxNative.B),
         Control("zl", Kind.BUTTON, L.t("Зелья", "Potions"), 0.64f, 0.86f, 0.12f, button = SnxNative.ZL),
         Control("plus", Kind.BUTTON, L.t("Меню", "Menu"), 0.58f, 0.07f, 0.10f, button = SnxNative.PLUS),
-        // скрытые по умолчанию: включаются в редакторе
-        Control("dpad", Kind.DPAD, "", 0.30f, 0.78f, 0.26f, visible = false),
-        Control("rstick", Kind.STICK, "", 0.62f, 0.62f, 0.30f, visible = false, rightStick = true),
-        Control("zr", Kind.BUTTON, "ZR", 0.70f, 0.13f, 0.11f, visible = false, button = SnxNative.ZR),
-        Control("minus", Kind.BUTTON, "−", 0.42f, 0.07f, 0.10f, visible = false, button = SnxNative.MINUS),
-        Control("rs", Kind.BUTTON, L.t("Центр", "Center"), 0.93f, 0.33f, 0.11f, visible = false, button = SnxNative.RSTICK),
-        Control("esc", Kind.BUTTON, "Esc", 0.50f, 0.07f, 0.10f, visible = false, vk = 0x1B),
-        Control("enter", Kind.BUTTON, L.t("Ввод", "Enter"), 0.36f, 0.07f, 0.10f, visible = false, vk = 0x0D),
-    ) + (1..9).map { n ->
-        // зелья 1–9 — цифры клавиатуры (как в игре на ПК)
-        Control("potion$n", Kind.BUTTON, "$n", 0.30f + 0.055f * (n - 1), 0.30f, 0.09f, visible = false, vk = 0x30 + n)
-    }
+    )
 
     fun load(ctx: Context): MutableList<Control> {
         val list = defaults().map { it.copy() }.toMutableList()
@@ -73,7 +60,7 @@ object TouchLayout {
                 c.x = o.optDouble("x", c.x.toDouble()).toFloat().coerceIn(0f, 1f)
                 c.y = o.optDouble("y", c.y.toDouble()).toFloat().coerceIn(0f, 1f)
                 c.size = o.optDouble("size", c.size.toDouble()).toFloat().coerceIn(MIN_SIZE, MAX_SIZE)
-                if (ver >= 4 || c.id != "minus") c.visible = o.optBoolean("visible", c.visible)
+                c.visible = o.optBoolean("visible", c.visible)
                 c.opacity = o.optDouble("opacity", c.opacity.toDouble()).toFloat().coerceIn(0.1f, 1f)
                 if (ver >= 2) c.floating = o.optBoolean("floating", c.floating)
                 c.toggle = o.optBoolean("toggle", c.toggle)

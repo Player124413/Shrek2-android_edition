@@ -46,15 +46,23 @@
 #include "host/boot/config.h"
 #include "host/boot/input.h"
 #include "host/boot/prof.h"
+#include "host/boot/rumble_mix.h"
 #include "platform/platform.h"
+#include "platform/switch/nxfps.h"
 #include "platform/window.h"
+#include "runtime/game/potion.h"
 #include "runtime/game/uobj.h"
+#include "runtime/hle/bink.h"
+#include "runtime/hle/d3d8.h"
 #include "runtime/hle/gl_cs.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/openal.h"
+#include "runtime/hle/overlay.h"
 #include "runtime/hle/user32.h"
 #include "runtime/process.h"
 #include "runtime/rt.h"
+
+extern void (*snx_save_notify_hook)(void);  // runtime/overrides_engine.c
 
 #ifdef SNX_VARIANT_RUS
 #define SNX_SD_DIR "sdmc:/switch/shrek2rus"
@@ -147,6 +155,7 @@ static void on_trap(CPU *c, u32 addr, const char *what)
     if (!t || (c->esp > t->stack_lo + 64 && c->esp <= t->stack_hi))  // esp мусорный (ловушка вне кода гостя) — без
         flush_guest_logs(c);                                          // вызовов гостя: rt_guest_call кладёт на стек
     hle_file_flush_all();
+    rumble_mix_emergency_stop();
     rt_platform_cpu_boost_reset();
 #ifdef SNX_PGO_GEN
     pgo_dump();  // счётчики — в памяти хоста: прогон до ловушки не пропадает
@@ -275,10 +284,76 @@ static _Atomic int g_exit_code;
 static _Atomic int g_shutdown_done;
 static void boot_shutdown(void);
 
+// Живая смена разрешения (Док <-> Портатив на Switch, выбор в Quick Menu, SNX_SETRES_TEST):
+// вызывает UWindowsViewport::Exec(L"SETRES WxH", *GLog) в потоке гостя строго между кадрами (pump_hook).
+// В MSVC множественного наследования UWindowsViewport::Exec (WinDrv.dll!0x11101186 -> 0x11107c90) принимает
+// this = Viewport + 0x30 (подобъект FExec; RenDev лежит по [this + 0x44] = [Viewport + 0x74]).
+static u64 g_setres_test_ns;
+static int g_setres_test_w, g_setres_test_h;
+
+static void apply_live_setres(int w, int h)
+{
+    static u32 vp_obj, exec_fn, glog_p;
+    GuestThread *t = rt_thread_current();
+    if (!t || w <= 0 || h <= 0 || !uo_init())
+        return;
+    if (!exec_fn) {
+        rt_module *windrv = rt_module_by_name("WinDrv");
+        rt_module *core = rt_module_by_name("Core");
+        exec_fn = windrv ? rt_module_export(windrv, "?Exec@UWindowsViewport@@UAEHPBGAAVFOutputDevice@@@Z", 0) : 0;
+        glog_p = core ? rt_module_export(core, "?GLog@@3PAVFOutputDevice@@A", 0) : 0;
+    }
+    if (!exec_fn || !glog_p)
+        return;
+    if (vp_obj && uo_at(rd32(g_mem, vp_obj + 4u)) != vp_obj)
+        vp_obj = 0;
+    if (!vp_obj) {
+        u32 cls = uo_find_class("WindowsViewport");
+        for (u32 i = 0, n = cls ? uo_count() : 0; i < n; i++) {
+            u32 o = uo_at(i);
+            if (o && uo_is_a_class(o, cls)) {
+                vp_obj = o;
+                break;
+            }
+        }
+    }
+    u32 glog = rd32(g_mem, glog_p);
+    if (!vp_obj || !glog || !rd32(g_mem, vp_obj + 0x74u))
+        return;
+    char cmd[48];
+#ifdef __SWITCH__
+    int n = snprintf(cmd, sizeof cmd, "SETRES %dx%df", w, h);
+#else
+    int n = snprintf(cmd, sizeof cmd, "SETRES %dx%d", w, h);
+#endif
+    if (n <= 0 || (size_t)n >= sizeof cmd)
+        return;
+    CPU *c = &t->cpu, saved = *c;
+    u32 buf = (saved.esp - 128u) & ~15u;
+    for (int i = 0; i <= n; i++)
+        wr16(g_mem, buf + 2u * (u32)i, (u8)cmd[i]);
+    c->esp = buf - 16u;
+    c->ecx = vp_obj + 0x30u;  // подобъект FExec
+    u32 args[2] = {buf, glog};
+    u64 t0 = rt_ticks_ns();
+    fprintf(stderr, "[boot] live %s...\n", cmd);
+    rt_platform_cpu_boost(1);
+    rt_guest_call(c, exec_fn, 2, args);
+    rt_platform_cpu_boost(0);
+    *c = saved;
+    fprintf(stderr, "[boot] live %s done in %.0f ms\n", cmd, (double)(rt_ticks_ns() - t0) / 1e6);
+}
+
 // События жизненного цикла ОС (главный поток SDL/libnx -> гость, звук, игровые часы)
 static void on_focus(int focused)
 {
     fprintf(stderr, "[boot] focus %s\n", focused ? "gained" : "lost");
+    input_on_focus(focused);
+    if (!focused) {
+        rumble_mix_stop_all(0);
+        rt_clock_reset_scale();
+        game_potion_set_slowmo_aura(0.0f);
+    }
     rt_clock_pause(!focused);
     openal_pause(!focused);
     u32 hwnd = user32_focus();
@@ -293,6 +368,9 @@ static void on_focus(int focused)
 static void on_resume(void)
 {
     fprintf(stderr, "[boot] resume from sleep\n");
+    rumble_mix_stop_all(0);
+    rt_clock_reset_scale();
+    game_potion_set_slowmo_aura(0.0f);
     // Поглотить время во сне в смещении часов гостя, чтобы UE2 не получил гигантский dt
     rt_clock_sync();
 }
@@ -336,6 +414,28 @@ static void pump_hook(void)
     if (g_uo_dump_ns && rt_ticks_ns() >= g_uo_dump_ns) {
         g_uo_dump_ns = 0;
         uo_explore();
+    }
+    if (g_setres_test_ns && rt_ticks_ns() >= g_setres_test_ns) {
+        unsigned bw = 0, bh = 0;
+        if (!bink_is_playing() && d3d8_frame_ready_for_setres(&bw, &bh)) {
+            g_setres_test_ns = 0;
+            apply_live_setres(g_setres_test_w, g_setres_test_h);
+        }
+    }
+    if (plat_poll_mode_change(rt_ticks_ns())) {
+        unsigned bw = 0, bh = 0;
+        if (!bink_is_playing() && d3d8_frame_ready_for_setres(&bw, &bh)) {
+            int tw = 1280, th = 720;
+            if (plat_is_docked())
+                input_docked_res(&tw, &th);
+            else
+                plat_screen_size(&tw, &th);
+            if (tw > 0 && th > 0 && ((unsigned)tw != bw || (unsigned)th != bh))
+                apply_live_setres(tw, th);
+        } else {
+            // Идёт ролик или загрузка: отложить до следующего интервала дебаунса
+            plat_mark_mode_dirty();
+        }
     }
     if (!g_deadline_ns || rt_ticks_ns() < g_deadline_ns)
         return;
@@ -483,8 +583,12 @@ static void boot_shutdown(void)
 {
     if (atomic_exchange(&g_shutdown_done, 1))
         return;
+    rt_clock_reset_scale();
+    game_potion_set_slowmo_aura(0.0f);
+    rumble_mix_stop_all(0);
     plat_quit();
     cs_stop();
+    nxfps_exit();
     openal_shutdown();
     hle_file_flush_all();
     rt_platform_cpu_boost_reset();
@@ -655,8 +759,18 @@ int main(int argc, char **argv)
         if (gap && atof(gap + 1) >= 0)
             g_cfg_test_gap_ns = (u64)(atof(gap + 1) * 1e6);
     }
+    if (getenv("SNX_SETRES_TEST")) {
+        double at = 0;
+        int w = 0, h = 0;
+        if (sscanf(getenv("SNX_SETRES_TEST"), "%lf:%dx%d", &at, &w, &h) == 3 && w > 0 && h > 0) {
+            g_setres_test_ns = rt_ticks_ns() + (u64)(at * 1e9);
+            g_setres_test_w = w;
+            g_setres_test_h = h;
+        }
+    }
     user32_pump_hook = pump_hook;
     rt_file_size_hook = hle_file_size_known;  // FileSize без открытия (runtime/overrides_launch.c)
+    snx_save_notify_hook = ov_notify_save;    // плашка сохранения в оверлее (runtime/overrides_engine.c)
     // гостевая рекурсия исполняется рекурсией хоста: главному потоку гостя — большой стек
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -690,11 +804,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "[boot] no SDL video, running headless\n");
         g_headless = 1;
     }
+    input_init(g_user);
 #ifdef __SWITCH__
     atexit(exit_process);  // после SDL: обработчики atexit идут в обратном порядке, этот — первым
-    // игра рисует в разрешении экрана (1280x720 в руках, 1920x1080 в доке), а не 800x600 с полосами
-    if (g_res_w < 0 && !g_headless)
-        plat_screen_size(&g_res_w, &g_res_h);
+    // игра рисует в разрешении экрана (1280x720 в руках; в доке — DockedResolution из Snx.ini, по ум. 1080p)
+    if (g_res_w < 0 && !g_headless) {
+        if (plat_is_docked())
+            input_docked_res(&g_res_w, &g_res_h);
+        else
+            plat_screen_size(&g_res_w, &g_res_h);
+    }
 #elif defined(__ANDROID__)
     atexit(exit_process);  // после SDL: обработчики atexit идут в обратном порядке, этот — первым
     // по умолчанию — экран телефона с масштабом SNX_RENDER_SCALE (лаунчер: «Качество картинки»); кадр
@@ -717,7 +836,6 @@ int main(int argc, char **argv)
 #endif
     if (g_res_w > 0)
         user32_set_screen(g_res_w, g_res_h);
-    input_init(g_user);
     plat_on_event = input_event;
     plat_on_tick = input_tick;
     pthread_t th;
@@ -744,6 +862,10 @@ int main(int argc, char **argv)
             // Гость ещё занят (например, загрузка карты при OnExitRequest): кольцо gl_cs не освобождаем на ходу,
             // чтобы не получить гонку с писателем, но закрываем звук и сбрасываем файлы на диск.
             atomic_store(&g_shutdown_done, 1);
+            rt_clock_reset_scale();
+            game_potion_set_slowmo_aura(0.0f);
+            rumble_mix_emergency_stop();
+            nxfps_exit();
             openal_shutdown();
             hle_file_flush_all();
             rt_platform_cpu_boost_reset();

@@ -53,11 +53,23 @@ target_link_libraries(config_test PRIVATE snx_hle snx_runtime)
 add_executable(camera_aspect_test camera_aspect_test.c $<TARGET_OBJECTS:snx_hle>)
 target_include_directories(camera_aspect_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(camera_aspect_test PRIVATE snx_hle snx_runtime)
-add_executable(rumble_test rumble_test.c $<TARGET_OBJECTS:snx_hle>)
+add_executable(rumble_test rumble_test.c ${PROJECT_SOURCE_DIR}/host/boot/rumble_mix.c $<TARGET_OBJECTS:snx_hle>)
 target_include_directories(rumble_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(rumble_test PRIVATE snx_hle snx_runtime)
+add_executable(input_ui_test input_ui_test.c $<TARGET_OBJECTS:snx_hle>)
+target_include_directories(input_ui_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(input_ui_test PRIVATE snx_hle snx_runtime)
+add_executable(hud_aspect_test hud_aspect_test.c $<TARGET_OBJECTS:snx_hle>)
+target_include_directories(hud_aspect_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(hud_aspect_test PRIVATE snx_hle snx_runtime)
+add_executable(clock_scale_test clock_scale_test.c)
+target_include_directories(clock_scale_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(clock_scale_test PRIVATE snx_runtime)
+add_executable(nxfps_test nxfps_test.c ${PROJECT_SOURCE_DIR}/platform/switch/nxfps.c)
+target_include_directories(nxfps_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(nxfps_test PRIVATE m)
 
-foreach(test rep_test fist_test crand_test perf_ovr_test vmem_test heap_test d3d8_ps_test d3d8_cs_test camera_aspect_test rumble_test dinput_test script_fix_test)
+foreach(test rep_test fist_test crand_test perf_ovr_test vmem_test heap_test d3d8_ps_test d3d8_cs_test camera_aspect_test rumble_test input_ui_test hud_aspect_test clock_scale_test nxfps_test dinput_test script_fix_test)
   add_test(NAME ${test} COMMAND ${test})
 endforeach()
 add_test(NAME wfile_test COMMAND wfile_test "${CMAKE_CURRENT_BINARY_DIR}/wfile-data")
@@ -68,5 +80,6 @@ set_tests_properties(wfile_no_cache_test PROPERTIES ENVIRONMENT "SNX_FILE_CACHE_
 add_test(NAME ini_test COMMAND ini_test "${CMAKE_CURRENT_BINARY_DIR}/ini-data")
 add_test(NAME loader_test COMMAND loader_test "${CMAKE_CURRENT_BINARY_DIR}/loader-data")
 set_tests_properties(rep_test fist_test crand_test perf_ovr_test vmem_test heap_test d3d8_ps_test d3d8_cs_test camera_aspect_test rumble_test
-                     dinput_test script_fix_test wfile_test wfile_no_cache_test bink_test config_test ini_test loader_test
+                     input_ui_test hud_aspect_test clock_scale_test nxfps_test dinput_test script_fix_test
+                     wfile_test wfile_no_cache_test bink_test config_test ini_test loader_test
                      PROPERTIES TIMEOUT 60)

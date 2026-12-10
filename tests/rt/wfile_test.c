@@ -25,6 +25,7 @@ void hle_kernel32_GetFileSize(CPU *c);
 void hle_kernel32_CloseHandle(CPU *c);
 void hle_kernel32_GetFileAttributesExW(CPU *c);
 void hle_kernel32_DeleteFileA(CPU *c);
+void hle_kernel32_FindFirstFileA(CPU *c);
 
 #define STACK 0x00200000u  // стек вызовов (адреса гостя)
 #define NAME 0x00300000u
@@ -199,6 +200,86 @@ int main(int argc, char **argv)
         if ((got != model_len || memcmp(disk, model, model_len)) && fails++ < 10)
             printf("save-like: file on disk %zu bytes, want %u\n", got, model_len);
         free(disk);
+    }
+    // регрессия падения на Switch при переходе уровня (Data Abort 0x101 в WriteFile/memmove):
+    // SavePackage > 4 МБ с возвратами TLazyArray::Serialize на 4 байта назад сразу после запуска ws_post,
+    // пока ws_worker пишет в фоне, плюс невыровненные крупные WriteFile (>= WBUF) и ReadFile (>= RBLK)
+    {
+        strcpy((char *)g_mem + NAME, "C:\\Shrek2\\System\\Save.tmp");
+        u32 aw[7] = {NAME, 0x40000000u /* GENERIC_WRITE */, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0};
+        u32 h = call(hle_kernel32_CreateFileA, 7, aw);
+        if (h == 0xFFFFFFFFu) {
+            printf("save-lazy-5mb: open failed\n");
+            fails++;
+        } else {
+            model_len = 0;
+            write_at(h, 0, 137);  // невыровненный заголовок
+            for (int blk = 0; blk < 30; blk++) {
+                u32 saved_pos = model_len;
+                write_at(h, saved_pos, 4);  // заглушка SkipPos (TLazyArray::Serialize)
+                u32 payload = (140u << 10) + (rnd(120u << 10)) + 7u;  // > WS_CHUNK (128 КБ), невыровненно
+                for (u32 left = payload; left;) {
+                    u32 n = left < 4096u ? left : 4096u;
+                    write_at(h, model_len, n);
+                    left -= n;
+                    ops++;
+                }
+                u32 end_pos = model_len;
+                // немедленный возврат внутрь только что отданного ws_worker участка (< wsent) и запись 4 байт
+                write_at(h, saved_pos, 4);
+                // возврат в конец и невыровненный хвост на той же 4 КБ странице
+                write_at(h, end_pos, 19);
+                ops += 3;
+            }
+            // правка заголовка в начале файла после переката за 4 МБ и ещё один блок с возвратом
+            write_at(h, 16, 64);
+            u32 tail_pos = model_len;
+            write_at(h, tail_pos, 4);
+            for (u32 i = 0; i < 40; i++)
+                write_at(h, model_len, 4096);
+            write_at(h, tail_pos, 4);
+            u32 ac[1] = {h};
+            call(hle_kernel32_CloseHandle, 1, ac);
+            hle_file_flush_all();
+            char path[1100];
+            snprintf(path, sizeof path, "%s/System/Save.tmp", argv[1]);
+            FILE *f = fopen(path, "rb");
+            u8 *disk = malloc(MAXF);
+            size_t got = f ? fread(disk, 1, MAXF, f) : 0;
+            if (f)
+                fclose(f);
+            if ((got != model_len || memcmp(disk, model, model_len)) && fails++ < 10)
+                printf("save-lazy-5mb: file on disk %zu bytes, want %u%s\n", got, model_len,
+                       got == model_len ? " (content differs)" : "");
+            free(disk);
+            // невыровненная крупная запись (>= WBUF) и невыровненное крупное чтение (>= RBLK) в g_mem + IO + 7
+            u32 hrw = open_file(2 /* CREATE_ALWAYS */);
+            if (hrw != 0xFFFFFFFFu) {
+                u32 big_n = (4u << 20) + 37u;
+                for (u32 i = 0; i < big_n; i++) {
+                    u8 v = (u8)rnd(256);
+                    g_mem[IO + 7u + i] = v;
+                    model[i] = v;
+                }
+                model_len = big_n;
+                u32 wargs[5] = {hrw, IO + 7u, big_n, OUT, 0};
+                if (!call(hle_kernel32_WriteFile, 5, wargs) || rd32(g_mem, OUT) != big_n)
+                    printf("unaligned-big: write failed\n"), fails++;
+                seek(hrw, 13u);
+                u32 rd_n = (300u << 10) + 29u;
+                memset(g_mem + IO + 11u, 0xA5, rd_n);
+                u32 rargs[5] = {hrw, IO + 11u, rd_n, OUT, 0};
+                if (!call(hle_kernel32_ReadFile, 5, rargs) || rd32(g_mem, OUT) != rd_n ||
+                    memcmp(g_mem + IO + 11u, model + 13u, rd_n))
+                    printf("unaligned-big: read mismatch\n"), fails++;
+                u32 ac2[1] = {hrw};
+                call(hle_kernel32_CloseHandle, 1, ac2);
+                hle_file_flush_all();
+                ops += 3;
+            } else {
+                fails++;
+            }
+        }
     }
     // перезапись ini (SaveConfig на каждой монете): только запись, CREATE_ALWAYS поверх существующего файла
     {
@@ -514,6 +595,11 @@ int main(int argc, char **argv)
     u32 ad7[7] = {NAME, 0x80000000u, 1, 0, 3, 0x80, 0};
     if (call(hle_kernel32_CreateFileA, 7, ad7) != 0xFFFFFFFFu && fails++ < 10)
         printf("directory: open must fail\n");
+    // регрессия use-after-free в find_first при отсутствии совпадений (ASan)
+    strcpy((char *)g_mem + NAME, "C:\\Shrek2\\System\\NoSuchPattern*.sav");
+    u32 af[2] = {NAME, IO};
+    if (call(hle_kernel32_FindFirstFileA, 2, af) != 0xFFFFFFFFu && fails++ < 10)
+        printf("find_first: missing pattern must fail\n");
     printf("wfile_test: %d operations, %d failed\n", ops, fails);
     return fails != 0;
 }

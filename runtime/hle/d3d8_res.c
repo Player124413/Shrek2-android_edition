@@ -408,17 +408,19 @@ static int write_movie(d3dsurf *s, const d3dfmt *f)
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     float sc = fminf((float)W / (float)mw, (float)H / (float)mh);
-    if (sc > 1.05f) {
-        GLint w = (GLint)((float)mw * sc), h = (GLint)((float)mh * sc);
-        if (w < W || h < H) {
-            // поля вокруг — чёрные, как на ПК в 4:3, где ролик закрывал экран (иначе на 16:9 по бокам — мир под ним)
-            glClearColor(0, 0, 0, 1);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
-        glBlitFramebuffer(0, 0, mw, mh, (W - w) / 2, (H - h) / 2, (W - w) / 2 + w, (H - h) / 2 + h,
-                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    } else
-        glBlitFramebuffer(0, 0, mw, mh, mx, my, mx + mw, my + mh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    GLint w = (GLint)((float)mw * sc + 0.5f), h = (GLint)((float)mh * sc + 0.5f);
+    if (w > W)
+        w = W;
+    if (h > H)
+        h = H;
+    if (w < W || h < H) {
+        // поля вокруг — чёрные, как на ПК в 4:3, где ролик закрывал экран (иначе на 16:9 по бокам — мир под ним)
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    GLenum filt = (w == mw && h == mh) ? GL_NEAREST : GL_LINEAR;
+    glBlitFramebuffer(0, 0, mw, mh, (W - w) / 2, (H - h) / 2, (W - w) / 2 + w, (H - h) / 2 + h,
+                      GL_COLOR_BUFFER_BIT, filt);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(2, fb);
     d3d8_bind_target(d3d8_dev());  // и маски/scissor — заново перед следующей отрисовкой

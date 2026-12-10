@@ -136,8 +136,20 @@ int hle_file_size_known(u32 wname, s64 *size)
 // заголовку и таблицам) правит буфер на месте; в буфер влезает сохранение целиком (2,2 МБ) — раньше оно уходило
 // кусками, по ≈70 мс на каждый возврат (tests/rt/wfile_test).
 #define WBUF (4u << 20)
+#define IO_PAGE 4096u
 static hfile *g_wb_files;
 static pthread_mutex_t g_wb_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Буфер на целых страницах 4 КБ: на Switch IPC fsFileRead/fsFileWrite (HipcMapAlias) временно снимает права
+// записи (Perm_R) или доступа (Perm_None) со всех 4 КБ страниц, задетых буфером — буфер не должен делить
+// страницу с заголовками malloc, соседними объектами кучи или данными, доступными другим потокам.
+static u8 *io_page_alloc(size_t n)
+{
+    size_t sz = (n + IO_PAGE - 1u) & ~(size_t)(IO_PAGE - 1u);
+    if (!sz)
+        sz = IO_PAGE;
+    return aligned_alloc(IO_PAGE, sz);
+}
 
 void hle_file_flush_all(void);
 
@@ -225,16 +237,21 @@ static int write_range(int fd, const u8 *p, s64 off, u32 n)
     return 1;
 }
 
-// Фоновая запись: накопилось WS_CHUNK (128 КБ) сверх отданного — оно уходит на диск в отдельном потоке, пока гость пишет
-// дальше (SavePackage сериализует уровень ≈0,6 с на Switch, а запись 2,1 МБ на SD — ещё ≈90 мс в том же кадре).
-// Запись гостя внутрь отданного правит буфер и помечает изменённое (dirty) — wb_flush пишет его заново вместе с
-// неотданным хвостом. SavePackage возвращается назад ≈8 раз: по 4 байта (длины ленивых массивов) и заголовок. Фоновая запись — одна на всех; пока она идёт, с дескриптором файла ничего не делается: все
-// обращения к нему идут через wb_flush, а тот её дожидается. Мелкие файлы (ini, лог) до порога не дорастают.
+// Фоновая запись: накопилось WS_CHUNK (128 КБ) сверх отданного — оно копируется в собственный выровненный по
+// странице 4 КБ буфер g_ws_buf и уходит на диск в отдельном потоке, пока гость пишет дальше (SavePackage
+// сериализует уровень ≈0,6 с на Switch, а запись 2–5 МБ на SD — ещё ≈90–350 мс в том же кадре). Копия в
+// отдельный страничный буфер обязательна: на Switch fsFileWrite (IPC HipcMapAlias) снимает право записи (Perm_R)
+// со всех 4 КБ страниц переданного буфера на время записи, и одновременный memcpy гостя в f->wbuf (возврат
+// TLazyArray::Serialize на 4 байта назад или продолжение на той же странице) давал Data Abort 0x101 (а на ПК —
+// гонку данных). Запись гостя внутрь отданного правит f->wbuf и помечает изменённое (dirty) — wb_flush ждёт
+// окончания ws_worker и пишет dirty заново вместе с неотданным хвостом. Мелкие файлы (ini, лог) до порога не дорастают.
 #define WS_CHUNK (128u << 10)
 static pthread_mutex_t g_ws_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ws_cv = PTHREAD_COND_INITIALIZER;
 static hfile *g_ws_file;  // фоновая запись: файл, ...
 static int g_ws_fd;
+static u8 *g_ws_buf;      // собственный 4 КБ-выровненный буфер ws_worker (не пересекается с f->wbuf)
+static u32 g_ws_cap;
 static const u8 *g_ws_src;  // ... откуда, куда и сколько
 static s64 g_ws_off;
 static u32 g_ws_len;
@@ -268,6 +285,9 @@ static void *ws_worker(void *arg)
 // отдать фону накопленное сверх wsent, если он свободен (иначе — в следующий раз или в wb_flush)
 static void ws_post(hfile *f)
 {
+    u32 len = f->wlen - f->wsent;
+    if (!len)
+        return;
     pthread_mutex_lock(&g_ws_lock);
     if (!g_ws_thread) {
         pthread_t t;
@@ -276,11 +296,25 @@ static void ws_post(hfile *f)
             pthread_detach(t);
     }
     if (g_ws_thread > 0 && !g_ws_file) {
+        if (len > g_ws_cap) {
+            u32 cap = (len + IO_PAGE - 1u) & ~(IO_PAGE - 1u);
+            if (cap < (256u << 10))
+                cap = 256u << 10;
+            u8 *nb = io_page_alloc(cap);
+            if (!nb) {
+                pthread_mutex_unlock(&g_ws_lock);
+                return;
+            }
+            free(g_ws_buf);
+            g_ws_buf = nb;
+            g_ws_cap = cap;
+        }
+        memcpy(g_ws_buf, f->wbuf + f->wsent, len);
         g_ws_file = f;
         g_ws_fd = f->fd;
-        g_ws_src = f->wbuf + f->wsent;
+        g_ws_src = g_ws_buf;
         g_ws_off = f->wpos + f->wsent;
-        g_ws_len = f->wlen - f->wsent;
+        g_ws_len = len;
         f->wsent = f->wlen;
         f->wjob = 1;
         pthread_cond_broadcast(&g_ws_cv);
@@ -466,6 +500,9 @@ void hle_file_flush_all(void) { flush_files(NULL); }
 static void flush_path(const char *host) { flush_files(host); }
 
 static _Atomic u64 g_fg_read_ns;  // время последнего чтения гостя с диска (образы пакетов ниже)
+#define IO_BOUNCE (256u << 10)
+static u8 *g_rd_bounce;
+static pthread_mutex_t g_rd_bounce_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // n байт с позиции off (до конца файла); -1 — ошибка
 static ssize_t read_at(hfile *f, s64 off, u8 *dst, size_t n)
@@ -481,16 +518,34 @@ static ssize_t read_at(hfile *f, s64 off, u8 *dst, size_t n)
         return -1;
     u64 t0 = rt_ticks_ns();
     atomic_store(&g_fg_read_ns, t0);  // поток подкачки образов уступает диск
+    // Невыровненный приёмник (прямое чтение >= 64 КБ в g_mem или MapViewOfFile) пропускаем через 4 КБ-выровненный
+    // буфер, чтобы IPC fsFileRead на Switch не снимал доступ (Perm_None) со страниц окна гостя.
+    u8 *bounce = NULL;
+    if (n && (((uintptr_t)dst & (IO_PAGE - 1u)) != 0 || (n & (IO_PAGE - 1u)) != 0)) {
+        pthread_mutex_lock(&g_rd_bounce_lock);
+        if (!g_rd_bounce)
+            g_rd_bounce = io_page_alloc(IO_BOUNCE);
+        bounce = g_rd_bounce;
+        if (!bounce)
+            pthread_mutex_unlock(&g_rd_bounce_lock);
+    }
     size_t got = 0;
     int err = 0;
     while (got < n) {
-        ssize_t r = read(f->fd, dst + got, n - got);
+        size_t want = n - got;
+        if (bounce && want > IO_BOUNCE)
+            want = IO_BOUNCE;
+        ssize_t r = read(f->fd, bounce ? bounce : dst + got, want);
         if (r <= 0) {
             err = r < 0 && !got;
             break;
         }
+        if (bounce)
+            memcpy(dst + got, bounce, (size_t)r);
         got += (size_t)r;
     }
+    if (bounce)
+        pthread_mutex_unlock(&g_rd_bounce_lock);
     g_hitch.reads++;  // строка [hitch] (d3d8_present)
     g_hitch.read_bytes += got;
     g_hitch.read_ns += rt_ticks_ns() - t0;
@@ -546,7 +601,7 @@ static rblock *rb_get(hfile *f, s64 idx)
             b = f->nblk >= RBLK_PER_FILE ? own_lru : free_b ? free_b : lru;
             if (b->f)
                 rb_free(b);
-            if (!b->data && !(b->data = malloc(RBLK)))
+            if (!b->data && !(b->data = io_page_alloc(RBLK)))
                 return NULL;
             ssize_t r = read_at(f, idx * RBLK, b->data, RBLK);
             if (r <= 0)
@@ -692,6 +747,10 @@ static void *fimg_worker(void *arg)
 {
     (void)arg;
     rt_platform_thread_background();
+    // Выделенный 4 КБ-выровненный буфер для read(): на Switch fsFileRead (IPC HipcMapAlias) временно
+    // снимает доступ (Perm_None) со всех 4 КБ страниц приёмника; чтение прямо в im->data роняло бы
+    // параллельный buffered_read на той же странице или соседние объекты кучи (Data Abort 0x101).
+    u8 *stage = io_page_alloc(FIMG_CHUNK);
     pthread_mutex_lock(&g_img_lock);
     for (;;) {
         fimage *im = fimg_next_work();
@@ -724,9 +783,11 @@ static void *fimg_worker(void *arg)
             if (atomic_load_explicit(&im->stale, memory_order_acquire))
                 break;
             u32 n = im->size - at < FIMG_CHUNK ? (u32)(im->size - at) : FIMG_CHUNK;
-            ssize_t r = read(fd, im->data + at, n);
+            ssize_t r = stage ? read(fd, stage, n) : read(fd, im->data + at, n);
             if (r <= 0)
                 break;
+            if (stage)
+                memcpy(im->data + at, stage, (size_t)r);
             at += r;
             atomic_store_explicit(&im->loaded, at, memory_order_release);
         }
@@ -1109,6 +1170,26 @@ void hle_kernel32_ReadFile(CPU *c)
     RET(5, 1);
 }
 
+// Запись из невыровненного буфера гостя (n >= WBUF, под g_wb_lock) через 4 КБ-выровненный буфер
+static int write_range_staged(int fd, const u8 *p, s64 off, u32 n)
+{
+    if (!n || (((uintptr_t)p & (IO_PAGE - 1u)) == 0 && (n & (IO_PAGE - 1u)) == 0))
+        return write_range(fd, p, off, n);
+    static u8 *g_wr_bounce;  // защищён g_wb_lock
+    if (!g_wr_bounce)
+        g_wr_bounce = io_page_alloc(IO_BOUNCE);
+    if (!g_wr_bounce)
+        return write_range(fd, p, off, n);
+    for (u32 done = 0; done < n;) {
+        u32 chunk = n - done > IO_BOUNCE ? IO_BOUNCE : n - done;
+        memcpy(g_wr_bounce, p + done, chunk);
+        if (!write_range(fd, g_wr_bounce, off + done, chunk))
+            return 0;
+        done += chunk;
+    }
+    return 1;
+}
+
 void hle_kernel32_WriteFile(CPU *c)
 {
     HLE_ENTER("WriteFile", 5);
@@ -1144,7 +1225,7 @@ void hle_kernel32_WriteFile(CPU *c)
                 RET(5, 0);
             }
         }
-        if (n < WBUF && !f->wbuf && (f->wbuf = malloc(WBUF)) != NULL)
+        if (n < WBUF && !f->wbuf && (f->wbuf = io_page_alloc(WBUF)) != NULL)
             wb_list(f);
         if (n < WBUF && f->wbuf) {
             if (!f->wlen)
@@ -1176,7 +1257,7 @@ void hle_kernel32_WriteFile(CPU *c)
             }
             r = (ssize_t)n;
         } else {
-            if (!f_open(f) || !write_range(f->fd, g_mem + ARG(1), f->pos, n)) {
+            if (!f_open(f) || !write_range_staged(f->fd, g_mem + ARG(1), f->pos, n)) {
                 r = -1;
                 err = errno;
             } else {
@@ -1631,8 +1712,9 @@ static u32 find_first(CPU *c, int wide)
     }
     f->count = vfs_list(f->rel_dir, &f->names);
     if (f->count < 0 || !find_fill(f, ARG(1))) {
+        u32 err = f->count < 0 ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
         close_find(f);
-        rt_set_last_error(f->count < 0 ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
+        rt_set_last_error(err);
         return 0xFFFFFFFFu;
     }
     u32 h = hle_obj_new(OBJ_FIND, f);

@@ -3,13 +3,11 @@ package com.shreknx.game
 import android.app.AlertDialog
 import android.content.Context
 import android.hardware.display.DisplayManager
-import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Process
 import android.view.Display
-import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.View
@@ -20,11 +18,10 @@ import org.libsdl.app.SDLActivity
 
 // Игра: SDLActivity (libSDL2.so + libmain.so, SDL_main из host/boot/main.c) в отдельном процессе :game.
 // Поверх поверхности SDL — экранное управление (TouchControlsView) и, по шестерёнке, редактор раскладки.
-class GameActivity : SDLActivity(), InputManager.InputDeviceListener, DisplayManager.DisplayListener {
+class GameActivity : SDLActivity(), DisplayManager.DisplayListener {
     private lateinit var settings: Settings
     private var touch: TouchControlsView? = null
     private var editor: LayoutEditor? = null
-    private var inputManager: InputManager? = null
     private var displayManager: DisplayManager? = null
     private val poll = object : Runnable {
         override fun run() {
@@ -56,10 +53,6 @@ class GameActivity : SDLActivity(), InputManager.InputDeviceListener, DisplayMan
         t.onGear = { gearMenu() }
         SDLActivity.mLayout.addView(t, RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         touch = t
-        inputManager = (getSystemService(Context.INPUT_SERVICE) as InputManager).also {
-            it.registerInputDeviceListener(this, null)
-        }
-        updateGamepad()
         t.post(poll)
         pickDisplayMode()
         displayManager = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).also {
@@ -138,7 +131,6 @@ class GameActivity : SDLActivity(), InputManager.InputDeviceListener, DisplayMan
     }
 
     override fun onDestroy() {
-        inputManager?.unregisterInputDeviceListener(this)
         displayManager?.unregisterDisplayListener(this)
         // libmain.so не умеет запускаться второй раз в том же процессе (окно гостя, глобальные состояния):
         // процесс :game завершается вместе с игрой, следующий запуск — с чистого листа. Сразу, до
@@ -261,22 +253,6 @@ class GameActivity : SDLActivity(), InputManager.InputDeviceListener, DisplayMan
             .setOnDismissListener { immersive() }
             .show()
     }
-
-    // ---------------------------------------------------------------- геймпад: экранное управление прячется
-    private fun updateGamepad() {
-        var pad = false
-        for (id in InputDevice.getDeviceIds()) {
-            val d = InputDevice.getDevice(id) ?: continue
-            val s = d.sources
-            if (!d.isVirtual && (s and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
-                    s and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK)) pad = true
-        }
-        touch?.hiddenByGamepad = pad && settings.hideWithGamepad
-    }
-
-    override fun onInputDeviceAdded(deviceId: Int) = updateGamepad()
-    override fun onInputDeviceRemoved(deviceId: Int) = updateGamepad()
-    override fun onInputDeviceChanged(deviceId: Int) = updateGamepad()
 
     companion object {
         const val EXTRA_ARGS = "snx.args"

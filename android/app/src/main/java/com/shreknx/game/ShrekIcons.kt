@@ -46,12 +46,6 @@ object ShrekIcons {
                 cutFill("M33.5 57 C40 53 45 61 50 58 C55 54.5 61 60 66.5 57 C65.5 67 59 73 50 73 C41 73 34.5 67 33.5 57 Z"),
                 cut("M60 45 C62.5 46.5 64.5 49 65.5 52", 3f)),
             "menu" to listOf(line("M33 34 L67 34 M33 50 L67 50 M33 66 L67 66", 8f)),
-            // центр камеры — прицел
-            "center" to listOf(
-                line("M50 26 L50 36 M50 64 L50 74 M26 50 L36 50 M64 50 L74 50", 6f),
-                line("M50 37 C57.2 37 63 42.8 63 50 C63 57.2 57.2 63 50 63 C42.8 63 37 57.2 37 50 C37 42.8 42.8 37 50 37 Z", 5f)),
-            "esc" to listOf(line("M36 36 L64 64 M64 36 L36 64", 8f)),
-            "enter" to listOf(line("M66 30 L66 52 C66 56 63 58 59 58 L34 58 M44 47 L33 58 L44 69", 7f)),
         )
     }
 
@@ -61,9 +55,6 @@ object ShrekIcons {
         "b" -> "jump"
         "zl" -> "potion"
         "plus" -> "menu"
-        "rs" -> "center"
-        "esc" -> "esc"
-        "enter" -> "enter"
         else -> null
     }
 

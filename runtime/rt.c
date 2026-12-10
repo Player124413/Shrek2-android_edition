@@ -525,15 +525,44 @@ u64 rt_ticks_ns(void)
 #endif
 }
 
-// Паузируемые монотонные часы гостя: защищают UE2 от гигантских дельт времени после HOME/сна.
+// Паузируемые монотонные часы гостя с опциональным плавным масштабированием скорости (тактическое slow-mo):
+// защищают UE2 от гигантских дельт времени после HOME/сна и позволяют замедлять игру без изменения LevelInfo.TimeDilation.
 // Инвариант под g_clock_lock: g_clock_guest + g_clock_off == g_clock_raw, g_clock_guest не убывает.
 #define RT_GUEST_MAX_STEP_NS 500000000ull  // 500 мс: защита от скачка при сне ОС без предварительной паузы
+// Скорость линейного перехода масштаба по реальному (raw) времени: полный размах 1.0 за 115 мс (~90 мс для 1.0 <-> 0.22).
+#define RT_CLOCK_RAMP_RATE (1.0 / 115000000.0)
 static pthread_mutex_t g_clock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_clock_init;
 static int g_clock_paused;
-static u64 g_clock_raw;    // последнее учтённое rt_ticks_ns()
-static u64 g_clock_guest;  // текущее гостевое время, нс
-static u64 g_clock_off;    // накопленное вычтенное время пауз и срезанных скачков
+static u64 g_clock_raw;            // последнее учтённое сырое время, нс
+static u64 g_clock_guest;          // текущее гостевое время, нс
+static u64 g_clock_off;            // накопленное вычтенное время пауз, срезанных скачков и замедления
+static double g_clock_scale = 1.0; // текущий масштаб течения времени [RT_CLOCK_SCALE_MIN, 1.0]
+static double g_clock_target = 1.0;
+static double g_clock_frac;        // дробный остаток наносекунд [0, 1) для точности на малых шагах
+
+int rt_clock_slow_active;
+u64 rt_clock_off_fast;
+u64 rt_clock_last_fast;
+u64 (*rt_clock_raw_hook)(void);
+
+static inline u64 clock_raw_ns(void)
+{
+    u64 (*hook)(void) = rt_clock_raw_hook;
+    return __builtin_expect(hook != NULL, 0) ? hook() : rt_ticks_ns();
+}
+
+static void clock_publish_fast_locked(void)
+{
+    u64 prev = __atomic_load_n(&rt_clock_last_fast, __ATOMIC_RELAXED);
+    while (g_clock_guest > prev &&
+           !__atomic_compare_exchange_n(&rt_clock_last_fast, &prev, g_clock_guest, 1, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED))
+        ;
+    __atomic_store_n(&rt_clock_off_fast, g_clock_off, __ATOMIC_RELEASE);
+    int slow = g_clock_paused || g_clock_scale != 1.0 || g_clock_target != 1.0;
+    __atomic_store_n(&rt_clock_slow_active, slow, __ATOMIC_RELEASE);
+}
 
 static void clock_init_locked(u64 raw)
 {
@@ -545,9 +574,28 @@ static void clock_init_locked(u64 raw)
     g_clock_off = 0;
 }
 
+// Если между вызовами гость читал lock-free путь rt_rdtsc() (raw - rt_clock_off_fast),
+// подтягиваем состояние под последнее уже отданное значение — строгая монотонность без ложного срезания шага.
+static void clock_sync_fast_locked(u64 raw)
+{
+    u64 lf = __atomic_load_n(&rt_clock_last_fast, __ATOMIC_ACQUIRE);
+    if (lf <= g_clock_guest)
+        return;
+    if (g_clock_off <= raw && lf <= raw - g_clock_off) {
+        g_clock_guest = lf;
+        g_clock_raw = lf + g_clock_off;
+    } else if (lf <= raw) {
+        g_clock_guest = lf;
+        g_clock_off = raw - g_clock_guest;
+        g_clock_raw = raw;
+        __atomic_store_n(&rt_clock_off_fast, g_clock_off, __ATOMIC_RELEASE);
+    }
+}
+
 static void clock_advance_locked(u64 raw)
 {
     clock_init_locked(raw);
+    clock_sync_fast_locked(raw);
     if (raw <= g_clock_raw)
         return;
     u64 dt = raw - g_clock_raw;
@@ -559,14 +607,50 @@ static void clock_advance_locked(u64 raw)
     if (dt > RT_GUEST_MAX_STEP_NS) {
         g_clock_off += dt - RT_GUEST_MAX_STEP_NS;
         dt = RT_GUEST_MAX_STEP_NS;
+        __atomic_store_n(&rt_clock_off_fast, g_clock_off, __ATOMIC_RELEASE);
     }
-    g_clock_guest += dt;
+    // Горячий путь 1.0x: 0 лишних float-операций и делений
+    if (g_clock_scale == 1.0 && g_clock_target == 1.0) {
+        g_clock_guest += dt;
+        return;
+    }
+    double s0 = g_clock_scale, st = g_clock_target;
+    double add;
+    if (s0 == st) {
+        add = (double)dt * s0 + g_clock_frac;
+    } else {
+        double diff = fabs(st - s0);
+        double t_need = diff / RT_CLOCK_RAMP_RATE;
+        if ((double)dt < t_need) {
+            double s1 = st > s0 ? s0 + (double)dt * RT_CLOCK_RAMP_RATE : s0 - (double)dt * RT_CLOCK_RAMP_RATE;
+            add = (double)dt * (0.5 * (s0 + s1)) + g_clock_frac;
+            g_clock_scale = s1;
+        } else {
+            add = t_need * (0.5 * (s0 + st)) + ((double)dt - t_need) * st + g_clock_frac;
+            g_clock_scale = st;
+        }
+    }
+    if (add < 0.0)
+        add = 0.0;
+    u64 g_dt = (u64)add;
+    if (g_dt > dt) {
+        g_dt = dt;
+        g_clock_frac = 0.0;
+    } else {
+        g_clock_frac = add - (double)g_dt;
+    }
+    g_clock_guest += g_dt;
+    g_clock_off += dt - g_dt;
+    if (g_clock_scale == 1.0 && g_clock_target == 1.0) {
+        g_clock_frac = 0.0;
+        clock_publish_fast_locked();
+    }
 }
 
 u64 rt_guest_ticks_ns(void)
 {
     pthread_mutex_lock(&g_clock_lock);
-    clock_advance_locked(rt_ticks_ns());
+    clock_advance_locked(clock_raw_ns());
     u64 r = g_clock_guest;
     pthread_mutex_unlock(&g_clock_lock);
     return r;
@@ -575,21 +659,63 @@ u64 rt_guest_ticks_ns(void)
 void rt_clock_pause(int on)
 {
     pthread_mutex_lock(&g_clock_lock);
-    clock_advance_locked(rt_ticks_ns());
+    clock_advance_locked(clock_raw_ns());
     g_clock_paused = on ? 1 : 0;
+    clock_publish_fast_locked();
     pthread_mutex_unlock(&g_clock_lock);
 }
 
 void rt_clock_sync(void)
 {
     pthread_mutex_lock(&g_clock_lock);
-    u64 raw = rt_ticks_ns();
+    u64 raw = clock_raw_ns();
     clock_init_locked(raw);
+    clock_sync_fast_locked(raw);
     if (raw > g_clock_raw) {
         g_clock_off += raw - g_clock_raw;
         g_clock_raw = raw;
     }
+    clock_publish_fast_locked();
     pthread_mutex_unlock(&g_clock_lock);
+}
+
+void rt_clock_set_target_scale(float scale)
+{
+    if (scale != scale)  // NaN -> безопасно 1.0f
+        scale = 1.0f;
+    else if (scale < RT_CLOCK_SCALE_MIN)
+        scale = RT_CLOCK_SCALE_MIN;
+    else if (scale > 1.0f)
+        scale = 1.0f;
+    pthread_mutex_lock(&g_clock_lock);
+    clock_advance_locked(clock_raw_ns());
+    g_clock_target = (double)scale;
+    if (g_clock_scale == 1.0 && g_clock_target == 1.0)
+        g_clock_frac = 0.0;
+    clock_publish_fast_locked();
+    pthread_mutex_unlock(&g_clock_lock);
+}
+
+void rt_clock_reset_scale(void)
+{
+    pthread_mutex_lock(&g_clock_lock);
+    clock_advance_locked(clock_raw_ns());
+    g_clock_scale = 1.0;
+    g_clock_target = 1.0;
+    g_clock_frac = 0.0;
+    clock_publish_fast_locked();
+    pthread_mutex_unlock(&g_clock_lock);
+}
+
+float rt_clock_scale(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&rt_clock_slow_active, __ATOMIC_ACQUIRE), 1))
+        return 1.0f;
+    pthread_mutex_lock(&g_clock_lock);
+    clock_advance_locked(clock_raw_ns());
+    float s = (float)g_clock_scale;
+    pthread_mutex_unlock(&g_clock_lock);
+    return s;
 }
 
 u64 (*rt_rdtsc_hook)(void);
@@ -597,7 +723,20 @@ u64 (*rt_rdtsc_hook)(void);
 u64 rt_rdtsc(void)
 {
     // «Такты» = наносекунды (1 ГГц); движок калибрует частоту сам.
-    return rt_rdtsc_hook ? rt_rdtsc_hook() : rt_ticks_ns();
+    // В обычном режиме (1.0x, без паузы) — lock-free быстрый путь raw - rt_clock_off_fast;
+    // при паузе или замедлении — через rt_guest_ticks_ns() (game.exe считает DeltaTime по rdtsc).
+    if (__builtin_expect(rt_rdtsc_hook != NULL, 0))
+        return rt_rdtsc_hook();
+    if (__builtin_expect(__atomic_load_n(&rt_clock_slow_active, __ATOMIC_ACQUIRE), 0))
+        return rt_guest_ticks_ns();
+    u64 raw = clock_raw_ns();
+    u64 off = __atomic_load_n(&rt_clock_off_fast, __ATOMIC_ACQUIRE);
+    u64 v = raw >= off ? raw - off : 0;
+    u64 prev = __atomic_load_n(&rt_clock_last_fast, __ATOMIC_ACQUIRE);
+    while (v > prev && !__atomic_compare_exchange_n(&rt_clock_last_fast, &prev, v, 1, __ATOMIC_RELEASE,
+                                                    __ATOMIC_RELAXED))
+        ;
+    return v > prev ? v : prev;
 }
 
 // ---------------------------------------------------------------- строковые операции
